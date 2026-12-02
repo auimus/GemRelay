@@ -55,6 +55,12 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   const invalidBearer = await postJson('/mcp', {}, { authorization: 'Bearer invalid-fixture-token' });
   assert.equal(invalidBearer.status, 401);
   assert.match(invalidBearer.headers.get('www-authenticate'), /error="invalid_token"/);
+  const iconReply = await go('/gemrelay-icon.png');
+  assert.equal(iconReply.status, 200);
+  assert.match(iconReply.headers.get('content-type'), /^image\/png/);
+  assert.match(iconReply.headers.get('cache-control'), /public, max-age=/);
+  assert.deepEqual(Buffer.from(await iconReply.arrayBuffer()), await readFile(new URL('../assets/icons/gemrelay.png', import.meta.url)));
+  assert.equal((await go('/gemrelay-icon.svg')).status, 404);
   const metadata = await go('/.well-known/oauth-protected-resource');
   assert.equal(metadata.status, 200);
   assert.deepEqual(await metadata.json(), await (await go('/.well-known/oauth-protected-resource/mcp')).json());
@@ -96,8 +102,11 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
     assert.equal(reply.status, 200);
     return (await reply.json()).result;
   };
-  await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {},
+  const initialized = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {},
     clientInfo: { name: 'test', version: '0.1.0' } });
+  assert.deepEqual(initialized.serverInfo.icons, [{ src: origin + '/gemrelay-icon.png', mimeType: 'image/png', sizes: ['256x256'] }]);
+  assert.match(initialized.instructions, /shared projects/i);
+  assert.doesNotMatch(initialized.instructions, /DBX/);
   const run = (name, args = {}) => rpc('tools/call', { name, arguments: args });
   const listed = await run('workspace_projects');
   assert.deepEqual(listed.structuredContent.projects.map(x => x.id), [p1.id, p2.id]);
@@ -115,7 +124,19 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   await save([{ ...p2, access: 'read' }]);
   assert.equal((await run('workspace_read', { projectId: p1.id, path: 'README.md' })).isError, true);
   assert.equal((await run('workspace_write', { ...write, path: 'missing.txt', revision: null })).isError, true);
-  handler = createWorkspaceApp({ ...appConfig, storage });
+  handler = createWorkspaceApp({ ...appConfig, storage, extensions: {
+    servers: () => [{ id: 'dbx', name: 'dbx', available: true }],
+    listTools: async () => [{ name: 'dbx_list_connections', inputSchema: { type: 'object' } }],
+  } });
+  const withExtensions = await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {},
+    clientInfo: { name: 'test', version: '0.1.0' } });
+  assert.match(withExtensions.instructions, /DBX database connections/);
+  assert.match(withExtensions.instructions, /reused within the conversation/);
+  const tools = (await rpc('tools/list', {})).tools;
+  assert.equal(tools.find(tool => tool.name === 'antigravity_mcp_find').annotations.readOnlyHint, true);
+  const discovery = await run('antigravity_mcp_find', { capability: 'database' });
+  assert.equal(discovery.structuredContent.server, 'dbx');
+  assert.equal(discovery.structuredContent.tools[0].name, 'dbx_list_connections');
   const refreshed = await form('/token', { client_id: client.client_id, client_secret: client.client_secret,
     grant_type: 'refresh_token', refresh_token: result.refresh_token });
   assert.equal(refreshed.status, 200);

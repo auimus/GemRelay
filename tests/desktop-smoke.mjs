@@ -86,8 +86,11 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   assert.deepEqual((await call('workspace_projects')).structuredContent.projects, []);
   assert.equal((await call('workspace_read', { projectId: 'p-aabbccddee01', path: 'README.md' })).isError, true);
   assert.equal((await call('antigravity_mcp_list')).structuredContent.servers[0].id, 'dbx');
+  const discovered = (await call('antigravity_mcp_find', { capability: 'database' })).structuredContent;
+  assert.equal(discovered.server, 'dbx');
+  assert.equal(discovered.tools[0].name, 'dbx_describe_table');
   assert.equal((await call('antigravity_mcp_tools', { server: 'dbx' })).structuredContent.tools[0].name, 'dbx_describe_table');
-  assert.equal((await call('antigravity_mcp_call', { server: 'dbx', tool: 'dbx_describe_table', argumentsJson: '{}' })).content[0].text,
+  assert.equal((await call('antigravity_mcp_call', { server: discovered.server, tool: discovered.tools[0].name, argumentsJson: '{}' })).content[0].text,
     'fixture describe result');
   assert.equal((await call('antigravity_skill_read', { id: 'global/demo' })).structuredContent.content, 'fixture skill instructions');
   await click('[data-page="stats"]');

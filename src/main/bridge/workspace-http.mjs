@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import express from 'express';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -7,7 +8,12 @@ import { workspaceTools } from './workspace-tools.mjs';
 import { workspaceOAuth } from './workspace-oauth.mjs';
 import { registerUpstream } from './upstream.mjs';
 import { fastctxWorkspace } from './fastctx-workspace.mjs';
+import { iconPath } from '../icons.mjs';
 
+const iconRoute = '/gemrelay-icon.png';
+const relayIcon = readFileSync(iconPath('gemrelay.png'));
+const workspaceInstructions = 'GemRelay provides scoped access to shared projects on this computer. Workspace operations use a registered project ID and enforce its current read/write permissions.';
+const extensionInstructions = ' It also supports discovery and invocation of supported Antigravity tools, including DBX database connections and queries when configured, and reading local Skill instructions. Previously discovered tool names and schemas can be reused within the conversation; GemRelay validates available tools and upstream permissions still apply.';
 const metadataRoot = '/.well-known/oauth-protected-resource';
 const traceStages = new Map([
   ['/mcp', 'MCP'], [metadataRoot, '资源发现（根路径）'], [metadataRoot + '/mcp', '资源发现（MCP 路径）'],
@@ -65,6 +71,7 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
     next();
   });
   if (health) app.get('/healthz', (_req, res) => res.json({ instance: health }));
+  app.get(iconRoute, (_req, res) => res.set('Cache-Control', 'public, max-age=86400').type('image/png').send(relayIcon));
   app.use(mcpAuthRouter({ provider, issuerUrl: base, resourceServerUrl: resource,
     resourceName: 'GemRelay', scopesSupported: ['mcp'], tokenOptions: opts,
     authorizationOptions: opts, revocationOptions: opts }));
@@ -72,6 +79,8 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
   const origins = new Set([base.origin, 'https://gemini.google.com', 'https://gemini.google']);
   const requireToken = requireBearerAuth({ verifier: provider, requiredScopes: ['mcp'], expectedResource: resource,
     resourceMetadataUrl: metadata.href });
+  const serverInfo = { name: 'antigravity-workspaces', title: 'GemRelay', version: '0.5.0',
+    icons: [{ src: new URL(iconRoute, base).href, mimeType: 'image/png', sizes: ['256x256'] }] };
   let inFlight = 0;
   app.all('/mcp', (req, res, next) => {
     const origin = req.get('origin');
@@ -89,8 +98,8 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
     next();
   }, express.json({ limit: '256kb', strict: true }), async (req, res) => {
     if (!req.body || Array.isArray(req.body)) return res.sendStatus(400);
-    const mcp = new McpServer({ name: 'antigravity-workspaces', title: 'GemRelay', version: '0.5.0' }, {
-      instructions: 'First call workspace_projects to get a project ID, then include that ID on each workspace call. Ask before changing files when the request only asks to inspect.',
+    const mcp = new McpServer(serverInfo, {
+      instructions: workspaceInstructions + (extensions ? extensionInstructions : ''),
     });
     res.once('close', () => { void mcp.close().catch(() => {}); });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

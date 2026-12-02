@@ -41,12 +41,18 @@
 
 ## Antigravity MCP 与调用记录
 
+有明确用途时，Gemini 可以直接调用 `antigravity_mcp_find`（例如 `capability: "database"`），一步找到 DBX 等已配置服务的工具和参数。它在同一个对话中可以复用已发现的工具；仍可按下面的流程手动浏览全部服务。
+
 1. `antigravity_mcp_list` 列出本机配置及哪些服务可桥接。
 2. `antigravity_mcp_tools` 用服务 ID 查询原工具说明和参数结构，支持搜索与分页。
 3. `antigravity_mcp_call` 按发现的原名和参数调用。DBX 沿用本机 DBX 的连接和权限；FastCtx 调用需要登记的项目 ID 和相对文件路径。任意终端执行和不受支持的服务只保留在本机。
 4. `antigravity_skills_list` 和 `antigravity_skill_read` 查找、分段读取可桥接的 Skill 指令，不运行脚本。
 
-**调用统计**按实际工具调用和 Skill 指令读取计数；**调用日志**在本机保留最近 300 条结果，可按名称和成功/失败筛选。记录不含凭据、工具参数、结果或项目文件路径。更新已关联的 Gemini 应用后，如仍只显示旧工具，先尝试在 Gemini 开发者模式同步工具架构。
+GemRelay 只在本机内存缓存工具清单和参数结构，有效期为 5 分钟；上游发送工具变更通知、断开或桥接停止时清空对应缓存。工具执行结果、数据库数据和凭据不做目录缓存。更改 Antigravity 的 MCP 配置后重启连接，重新读取配置。
+
+**调用统计**按实际工具调用和 Skill 指令读取计数；**调用日志**在本机保留最近 300 条结果，可按名称和成功/失败筛选。记录不含凭据、工具参数、结果或项目文件路径。
+
+升级后，如 Gemini 仍显示旧工具，在 **开发者模式 → Tool Schemas → Sync schema** 同步。GemRelay 随 MCP 握手提供与桌面版一致的图标，是否在自定义应用列表中显示由 Gemini 客户端决定。
 
 ## 开发和打包
 

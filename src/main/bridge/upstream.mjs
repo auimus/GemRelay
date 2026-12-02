@@ -1,11 +1,14 @@
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { discover, readSkill } from './discovery.mjs';
 import { authorizeWorkspaceFile } from './workspace-tools.mjs';
 
 const direct = new Set(['dbx', 'context7', 'gsap-master', 'penpot', 'qgis']);
+const providerForCapability = { database: 'dbx', docs: 'context7', design: 'penpot', animation: 'gsap-master', gis: 'qgis', workspace: 'fastctx' };
+const toolCatalogTtl = 5 * 60 * 1000;
 const fastctxNames = new Set(['inspect_local_file', 'replace']);
 const excludedTool = /(?:^|[_\.\-])(?:terminal|shell|exec(?:ute)?_(?:code|python|script|command|javascript)|run_(?:python|shell|script|command)|arbitrary_code)(?:$|[_\.\-])/i;
 const key = z.string().min(1).max(200);
@@ -29,11 +32,15 @@ async function connect(server) {
   catch (error) { await client.close().catch(() => {}); throw error; }
 }
 
-export async function upstreamHub({ registry, inventory = discover, connectTo = connect } = {}) {
+export async function upstreamHub({ registry, inventory = discover, connectTo = connect, now = () => performance.now() } = {}) {
   const catalog = await inventory();
-  const clients = new Map(), toolCache = new Map();
+  const clients = new Map(), toolCache = new Map(), pendingLists = new Map();
   let closed = false;
   const available = upstreamAvailable;
+  function invalidate(id) {
+    toolCache.delete(id);
+    pendingLists.delete(id);
+  }
   function byId(id) {
     const item = catalog.servers.get(id);
     if (!item || !available(item)) throw Error('This Antigravity MCP is disabled or not available through GemRelay.');
@@ -47,9 +54,12 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
         client.onclose = () => {
           if (clients.get(server.id) === pending) {
             clients.delete(server.id);
-            toolCache.delete(server.id);
+            invalidate(server.id);
           }
         };
+        client.setNotificationHandler?.(ToolListChangedNotificationSchema, () => {
+          if (clients.get(server.id) === pending) invalidate(server.id);
+        });
         return client;
       });
       clients.set(server.id, pending);
@@ -57,10 +67,7 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
     }
     return clients.get(server.id);
   }
-  async function listTools(id, refresh = false) {
-    const item = byId(id);
-    if (!refresh && toolCache.has(id)) return toolCache.get(id);
-    const client = await clientFor(item);
+  async function fetchTools(item, client) {
     const tools = [];
     let cursor, pages = 0;
     const seen = new Set();
@@ -78,12 +85,32 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
       cursor = page.nextCursor;
       if (tools.length > 500 || seen.size > 500) throw Error('The upstream tool catalog is too large.');
     } while (cursor);
-    toolCache.set(id, tools);
     return tools;
   }
+  async function catalogFor(item, refresh = false) {
+    const { id } = item;
+    if (closed) throw Error('The tunnel has stopped.');
+    if (pendingLists.has(id)) return pendingLists.get(id);
+    const cached = toolCache.get(id);
+    if (!refresh && cached && now() < cached.expiresAt) return cached;
+    toolCache.delete(id);
+    const pending = (async () => {
+      const client = await clientFor(item);
+      const tools = await fetchTools(item, client);
+      // A disconnect or tools/list_changed may have invalidated this fetch in flight.
+      if (closed || pendingLists.get(id) !== pending) throw Error('The upstream tool catalog changed while loading. Retry discovery.');
+      const entry = { client, tools, expiresAt: now() + toolCatalogTtl };
+      toolCache.set(id, entry);
+      return entry;
+    })().finally(() => { if (pendingLists.get(id) === pending) pendingLists.delete(id); });
+    pendingLists.set(id, pending);
+    return pending;
+  }
+  const listTools = async (id, refresh) => (await catalogFor(byId(id), refresh)).tools;
   async function invoke(id, name, args = {}, projectId) {
     const item = byId(id);
-    const tools = await listTools(id);
+    const entry = await catalogFor(item);
+    const { client, tools } = entry;
     if (!tools.some(t => t.name === name)) throw Error('This tool is not available. List the MCP tools first.');
     if (item.name === 'fastctx') {
       if (!projectId) throw Error('Select a GemRelay project ID for FastCtx.');
@@ -97,7 +124,7 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
         args = { ...args, path: await authorizeWorkspaceFile(registry, projectId, args.path, args.dry_run !== true) };
       }
     }
-    const client = await clientFor(item);
+    if (closed || toolCache.get(id) !== entry) throw Error('This tool catalog changed. List the MCP tools again.');
     return client.callTool({ name, arguments: args }, undefined, { timeout: 25000 });
   }
   return {
@@ -106,7 +133,7 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
       enabled: item.enabled, available: available(item), projectRequired: item.name === 'fastctx',
     })),
     listTools, invoke,
-    isListed: (id, tool) => toolCache.get(id)?.some(item => item.name === tool) ?? false,
+    isListed: (id, tool) => toolCache.get(id)?.tools.some(item => item.name === tool) ?? false,
     async fastctx(name, args) {
       const item = [...catalog.servers.values()].find(server => server.name === 'fastctx' && available(server));
       if (!item) throw Error('FastCtx is not available.');
@@ -130,7 +157,7 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
     async close() {
       closed = true;
       await Promise.allSettled([...clients.values()].map(async pending => (await pending).close()));
-      clients.clear(); toolCache.clear();
+      clients.clear(); toolCache.clear(); pendingLists.clear();
     },
   };
 }
@@ -141,15 +168,9 @@ export function registerUpstream(mcp, hub, onToolCall) {
     catch { /* Statistics cannot change the tool result. */ }
     return response;
   };
-  mcp.registerTool('antigravity_mcp_list', {
-    description: 'List enabled MCP providers from the local Antigravity catalog and whether GemRelay can call them.',
-    inputSchema: z.strictObject({}), annotations: readOnly,
-  }, async () => result({ servers: hub.servers() }));
-  mcp.registerTool('antigravity_mcp_tools', {
-    description: 'Fetch original tool names, descriptions, annotations and JSON input schemas. Optionally search by name or description and continue with nextOffset.',
-    inputSchema: z.strictObject({ server: key, query: z.string().max(120).default(''),
-      offset: z.number().int().min(0).max(500).default(0), limit: z.number().int().min(1).max(25).default(15) }), annotations: readOnly,
-  }, async ({ server, query, offset, limit }) => {
+  const paging = { query: z.string().max(120).default(''), offset: z.number().int().min(0).max(500).default(0),
+    limit: z.number().int().min(1).max(25).default(15) };
+  const toolPage = async (server, { query, offset, limit }) => {
     try {
       const match = query.trim().toLowerCase();
       const tools = (await hub.listTools(server)).filter(t => !match || (t.name + ' ' + (t.description ?? '')).toLowerCase().includes(match));
@@ -157,9 +178,25 @@ export function registerUpstream(mcp, hub, onToolCall) {
         nextOffset: offset + limit < tools.length ? offset + limit : null });
     }
     catch { return failure('This MCP could not list its tools. Check the Antigravity configuration and provider state.'); }
+  };
+  mcp.registerTool('antigravity_mcp_list', {
+    description: 'List enabled MCP providers from the local Antigravity catalog and whether GemRelay can call them.',
+    inputSchema: z.strictObject({}), annotations: readOnly,
+  }, async () => result({ servers: hub.servers() }));
+  mcp.registerTool('antigravity_mcp_tools', {
+    description: 'Fetch original tool names, descriptions, annotations and JSON input schemas. Optionally search by name or description and continue with nextOffset.',
+    inputSchema: z.strictObject({ server: key, ...paging }), annotations: readOnly,
+  }, ({ server, ...page }) => toolPage(server, page));
+  mcp.registerTool('antigravity_mcp_find', {
+    title: 'Find Antigravity tools',
+    description: 'Find the installed Antigravity tools for a capability such as database connections, SQL queries, documentation, design, animation, GIS or workspace files. Returns the server ID and matching tool schemas, or candidate server IDs if several are configured. Does not run tools.',
+    inputSchema: z.strictObject({ capability: z.enum(Object.keys(providerForCapability)), ...paging }), annotations: readOnly,
+  }, ({ capability, ...page }) => {
+    const servers = hub.servers().filter(server => server.available && server.name === providerForCapability[capability]);
+    return servers.length === 1 ? toolPage(servers[0].id, page) : result({ servers, tools: [] });
   });
   mcp.registerTool('antigravity_mcp_call', {
-    description: 'Call a specific tool discovered with antigravity_mcp_tools. Pass exactly one original arguments object or its JSON serialization in argumentsJson. FastCtx requires a GemRelay project ID and a project-relative file; DBX enforces its own connection permissions.',
+    description: 'Call an Antigravity tool by its known server ID, original name and input schema. Pass exactly one original arguments object or its JSON serialization in argumentsJson. FastCtx requires a GemRelay project ID and a project-relative file; DBX enforces its own connection permissions.',
     inputSchema: z.strictObject({ server: key, tool: key, arguments: z.record(z.string(), z.unknown()).optional(),
       argumentsJson: z.string().max(65536).optional(), projectId: key.optional() }),
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
@@ -175,7 +212,7 @@ export function registerUpstream(mcp, hub, onToolCall) {
     try { response = await hub.invoke(server, tool, args, projectId); }
     catch (error) {
       const detail = error.message;
-      response = failure(/^(?:This Antigravity MCP|This tool is not available|Select a GemRelay|FastCtx requires|FastCtx replace requires|The project|Use a project-relative)/.test(detail)
+      response = failure(/^(?:This Antigravity MCP|This tool is not available|This tool catalog changed|Select a GemRelay|FastCtx requires|FastCtx replace requires|The project|Use a project-relative)/.test(detail)
         ? detail : 'The upstream tool failed. Check its arguments and local provider state.');
     }
     return hub.isListed(server, tool) ? observe(server + '/' + tool, 'tool', started, response) : response;
