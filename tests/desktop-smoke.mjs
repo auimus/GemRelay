@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { app } from 'electron';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -14,8 +15,9 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
     throw Error('UI assertion failed: ' + label);
   };
   await fs.mkdir(path.join(root, '测试项目'), { recursive: true });
-  await expect('document.querySelector("#version")?.textContent.includes("0.4")', 'bootstrap');
+  await expect('document.querySelector("#version")?.textContent === "v0.5.0"', 'bootstrap');
   assert.equal(await evalPage('document.title'), 'GemRelay');
+  await expect('document.querySelector("#brand-icon")?.complete && document.querySelector("#brand-icon").naturalWidth === 64', 'sidebar SVG loaded');
   if (process.platform === 'win32') assert.ok(trayAvailable, 'Tray did not initialize');
   await click('[data-page="projects"]');
   await click('[data-action="add"]');
@@ -49,6 +51,69 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   await click('[data-page="overview"]');
   await click('[data-action="start"]');
   await expect('!!document.querySelector("[data-action=stop]") && document.querySelector(".connection-heading .pill").textContent === "已连接"', 'fixture tunnel online');
+  await expect('!!document.querySelector("[data-action=setupGemini]") && document.querySelector("[data-action=copyClientId]").disabled', 'overview routes to one-time setup');
+  await click('[data-action="setupGemini"]');
+  await expect('document.querySelector("#gemini-auth")?.open && document.activeElement?.id === "oauth-redirect"', 'home opens and focuses one-time setup');
+  await expect('document.querySelector("#gemini-auth [data-action=copyClientId]").disabled', 'manual copies disabled before setup');
+  await evalPage('document.querySelector("#oauth-redirect").value = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-fixture"; document.querySelector("#manual-oauth-form").requestSubmit()');
+  await expect('!document.querySelector("[data-action=copyClientId]").disabled', 'manual credentials ready');
+  await click('[data-page="overview"]');
+  await click('[data-action="copyClientId"]');
+  await expect('document.querySelector("#toast").textContent.includes("客户端 ID 已复制")', 'copy client ID');
+  await click('[data-action="copyClientSecret"]');
+  await expect('document.querySelector("#toast").textContent.includes("客户端密钥已复制")', 'copy client secret');
+  assert.deepEqual(qaTransport.copied(), [tunnel.manualCredential('id'), tunnel.manualCredential('secret')]);
+  const rendererData = await evalPage('(async () => JSON.stringify(await window.studio.snapshot()) + document.body.innerHTML)()');
+  for (const credential of qaTransport.copied()) assert.ok(!rendererData.includes(credential));
+  await evalPage('document.querySelector("#main").scrollTop=0');
+  await wait(3900);
+  await fs.writeFile(path.join(root, 'connection-setup.png'), (await win.webContents.capturePage()).toPNG());
+  const redirect = 'https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-fixture';
+  const verifier = 'V'.repeat(64);
+  const send = (route, options) => fetch(qaTransport.address() + route,
+    { ...options, redirect: 'manual', signal: AbortSignal.timeout(3500) });
+  const auth = await send('/authorize?' + new URLSearchParams({ client_id: tunnel.manualCredential('id'), redirect_uri: redirect,
+    response_type: 'code', code_challenge_method: 'S256', code_challenge: createHash('sha256').update(verifier).digest('base64url') }));
+  assert.equal(auth.status, 303);
+  const token = await (await send('/token', { method: 'POST', body: new URLSearchParams({ grant_type: 'authorization_code',
+    client_id: tunnel.manualCredential('id'), client_secret: tunnel.manualCredential('secret'), redirect_uri: redirect,
+    code: new URL(auth.headers.get('location')).searchParams.get('code'), code_verifier: verifier }) })).json();
+  assert.ok(token.access_token);
+  const call = (name, args = {}) => send('/mcp', { method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: 'Bearer ' + token.access_token },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+  }).then(r => r.json()).then(r => r.result);
+  assert.deepEqual((await call('workspace_projects')).structuredContent.projects, []);
+  assert.equal((await call('workspace_read', { projectId: 'p-aabbccddee01', path: 'README.md' })).isError, true);
+  assert.equal((await call('antigravity_mcp_list')).structuredContent.servers[0].id, 'dbx');
+  assert.equal((await call('antigravity_mcp_tools', { server: 'dbx' })).structuredContent.tools[0].name, 'dbx_describe_table');
+  assert.equal((await call('antigravity_mcp_call', { server: 'dbx', tool: 'dbx_describe_table', argumentsJson: '{}' })).content[0].text,
+    'fixture describe result');
+  assert.equal((await call('antigravity_skill_read', { id: 'global/demo' })).structuredContent.content, 'fixture skill instructions');
+  await click('[data-page="stats"]');
+  await expect('document.querySelector(".metric strong")?.textContent === "3" && document.querySelectorAll(".metric strong")[3]?.textContent === "1"',
+    'tool and Skill calls appear in separate metrics');
+  await wait(140);
+  await fs.writeFile(path.join(root, 'activity-stats.png'), (await win.webContents.capturePage()).toPNG());
+  await click('[data-page="logs"]');
+  await expect('document.querySelectorAll(".log-table tbody tr").length === 4', 'all actual calls, but not catalog browsing, appear in the log');
+  assert.doesNotMatch(await evalPage('document.querySelector(".log-table").textContent'), /fixture describe result|fixture skill instructions/);
+  await wait(140);
+  await fs.writeFile(path.join(root, 'activity-logs.png'), (await win.webContents.capturePage()).toPNG());
+  await evalPage('const filter = document.querySelector("#activity-outcome"); filter.value = "failure"; filter.dispatchEvent(new Event("change", {bubbles:true}))');
+  await expect('document.querySelectorAll(".log-table tbody tr").length === 1 && document.querySelector(".log-table tbody").textContent.includes("workspace_read")', 'failure filter');
+  await click('[data-page="settings"]');
+  await click('[data-action="startDiagnostics"]');
+  await expect('!document.querySelector("[data-action=copyDiagnostics]").disabled', 'diagnostics activated');
+  await fetch(qaTransport.address() + '/.well-known/oauth-protected-resource?secret=never-copy-this', { signal: AbortSignal.timeout(2000) });
+  await click('[data-action="copyDiagnostics"]');
+  await expect('document.querySelector("#toast").textContent.includes("关联诊断已复制")', 'copy diagnostics');
+  assert.match(qaTransport.copied().at(-1), /资源发现（根路径） · GET · 200/);
+  assert.doesNotMatch(qaTransport.copied().at(-1), /never-copy-this/);
+  await evalPage('document.querySelector("#oauth-diagnostics").scrollIntoView({block:"center"})');
+  await wait(180);
+  await fs.writeFile(path.join(root, 'manual-oauth.png'), (await win.webContents.capturePage()).toPNG());
+  await click('[data-page="overview"]');
   reopen();
   assert.ok(win.isVisible());
   win.close();
@@ -70,6 +135,9 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   await expect('document.querySelector("#modal-title")?.textContent === "退出客户端？"', 'explicit quit action');
   await fs.writeFile(path.join(root, 'verification.log'),
     'PASS Electron renderer and IPC: add, default read, confirm write, persist, configure, remove without deletion, resource view and renderer isolation.\n' +
+    'PASS Manual Gemini OAuth: setup, separate copy actions, and no credentials exposed to renderer.\n' +
+    'PASS OAuth diagnostics: opt-in, root discovery captured, query excluded from copied report.\n' +
+    'PASS Overview setup, local analytics and log filter: authenticated real loopback tool calls render and can be filtered.\n' +
     'PASS Windows desktop lifecycle: closing window hides UI without stopping the actual loopback MCP server, reopen preserves it, explicit stop shuts it down, explicit quit exits.\n');
   await click('#modal button[value="confirm"]');
 }

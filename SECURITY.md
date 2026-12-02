@@ -1,7 +1,8 @@
 # Security
 
 - Treat workspace file names and content as untrusted data. The Electron page is local, sandboxed and has no Node.js access. File selection happens in the main process.
-- The web service listens on loopback. ngrok publishes port access, not a trust boundary; HTTPS MCP operations require OAuth and a local pairing secret.
+- The web service listens on loopback. ngrok publishes port access, not a trust boundary. New OAuth grants require a desktop-provisioned confidential client, an exact Gemini callback, verified PKCE and the client secret at token exchange. The public interface cannot register clients.
 - A workspace should be restricted to one reviewable repository or folder. Never share a home folder, a password store, the application's user-data directory, or a directory that contains those files. Separate the desktop app and project environments where possible.
 - File operations do not start a shell. Workspace access intentionally excludes hidden paths, common credential names, links and binary files.
-- Stop the connection and revoke authorization before investigating a suspected incident. Rotate the ngrok Authtoken in the Dashboard if exposed. Report issues privately to the repository maintainer; do not post credentials, pairing codes or private paths.
+- Stop the connection and revoke authorization before investigating a suspected incident. Rotate the ngrok Authtoken in the Dashboard if exposed. Report issues privately to the repository maintainer; do not post credentials or private paths.
+- Antigravity tools supported by the relay keep their upstream permissions; review DBX and other local provider grants before use. FastCtx file calls are restricted to selected project text files. Tool arguments, results, and credentials are excluded from local activity logs.

@@ -6,7 +6,10 @@ const invoke = name => async (...args) => {
 };
 contextBridge.exposeInMainWorld('studio', Object.freeze({
   snapshot: invoke('snapshot'), add: invoke('add'), import: invoke('import'), permission: invoke('permission'),
+  activity: invoke('activity'),
   remove: invoke('remove'), copyId: invoke('copyId'), saveSettings: invoke('saveSettings'), clearToken: invoke('clearToken'),
+  setupManualClient: invoke('setupManualClient'), copyManualCredential: invoke('copyManualCredential'),
+  startDiagnostics: invoke('startDiagnostics'), copyDiagnostics: invoke('copyDiagnostics'),
   revoke: invoke('revoke'), start: invoke('start'), stop: invoke('stop'), quit: invoke('quit'), action: invoke('action'), resources: invoke('resources'),
   onStatus: callback => { ipcRenderer.on('studio:status', (_, status) => callback(status)); },
 }));

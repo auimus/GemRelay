@@ -1,17 +1,25 @@
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { InvalidGrantError, InvalidRequestError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 
 const callbackHosts = new Set(['oauth-redirect.googleusercontent.com', 'oauth-redirect-sandbox.googleusercontent.com',
   'oauth-redirect-test.googleusercontent.com']);
+const maxStateBytes = 4096;
 const random = () => randomBytes(32).toString('base64url');
-const hash = value => createHash('sha256').update(value).digest();
-const equal = (a, b) => typeof a === 'string' && timingSafeEqual(hash(a), hash(b));
+function geminiRedirect(value) {
+  if (typeof value !== 'string' || value.length > 1024) return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && callbackHosts.has(url.hostname) &&
+      !(url.port || url.username || url.password || url.hash || url.search) && /^\/[ra]\/[a-zA-Z0-9._-]+$/.test(url.pathname);
+  } catch { return false; }
+}
 
-export function workspaceOAuth({ origin, pairing, testRedirect, storage }) {
+export function workspaceOAuth({ origin, storage }) {
   const prior = storage?.load() ?? {};
-  const clients = new Map(prior.clients), approvals = new Map(), codes = new Map(),
+  const clients = new Map(prior.clients), codes = new Map(),
     sessions = new Map(prior.sessions), tokens = new Map(prior.tokens);
-  const save = () => storage?.save({ clients: [...clients], sessions: [...sessions], tokens: [...tokens] });
+  let selectedManual = prior.selectedManual, manualQueue = Promise.resolve();
+  const save = () => storage?.save({ clients: [...clients], sessions: [...sessions], tokens: [...tokens], selectedManual });
   const resource = new URL('/mcp', origin);
   const accessLifetime = 30 * 60;
   const now = () => Date.now();
@@ -30,38 +38,30 @@ export function workspaceOAuth({ origin, pairing, testRedirect, storage }) {
     if (!found || found.client !== client.client_id) throw new InvalidGrantError('Invalid authorization code');
     return found;
   };
-  const consentHost = testRedirect ? '' : ' https://oauth-redirect.googleusercontent.com https://oauth-redirect-sandbox.googleusercontent.com https://oauth-redirect-test.googleusercontent.com';
   const provider = {
     clientsStore: {
       async getClient(id) { return clients.get(id); },
-      async registerClient(client) {
-        if (clients.size >= 40) throw new InvalidRequestError('Temporary registration capacity reached');
-        if (!client.redirect_uris?.length || client.redirect_uris.length > 8 || client.redirect_uris.some(uri => {
-          if (testRedirect && uri === testRedirect) return false;
-          const u = new URL(uri);
-          return u.protocol !== 'https:' || !callbackHosts.has(u.hostname) || !!(u.port || u.username || u.password || u.hash || u.search)
-            || !/^\/[ra]\/[a-zA-Z0-9._-]+$/.test(u.pathname);
-        })) throw new InvalidRequestError('Use a registered Gemini callback URI');
-        const saved = { ...client };
-        clients.set(saved.client_id, saved);
-        try { await save(); } catch (e) { clients.delete(saved.client_id); throw e; }
-        return saved;
-      },
     },
     async authorize(client, params, res) {
+      // Only credentials provisioned in the trusted desktop UI can start a new grant.
+      if (client.gemRelayManual !== true || client.token_endpoint_auth_method !== 'client_secret_post' ||
+          typeof client.client_secret !== 'string' || !client.client_secret ||
+          !geminiRedirect(params.redirectUri) || !client.redirect_uris?.includes(params.redirectUri))
+        throw new InvalidRequestError('Use the client ID and secret generated in GemRelay');
       if (params.resource && params.resource.href !== resource.href) throw new InvalidRequestError('Unexpected resource');
-      if (!/^[\w-]{43}$/.test(params.codeChallenge) || (params.state?.length ?? 0) > 512) throw new InvalidRequestError('Invalid OAuth request');
-      prune(approvals);
-      if (approvals.size >= 40) throw new InvalidRequestError('Too many pending approvals');
-      const ticket = random();
-      approvals.set(ticket, { client: client.client_id, params, expires: now() + 5 * 60000 });
+      if (!/^[\w-]{43}$/.test(params.codeChallenge)) throw new InvalidRequestError('Invalid PKCE challenge');
+      if (Buffer.byteLength(params.state ?? '', 'utf8') > maxStateBytes)
+        throw new InvalidRequestError('OAuth state is too long');
+      prune(codes);
+      if (codes.size >= 40) throw new InvalidRequestError('Too many pending authorization codes');
+      const code = random();
+      codes.set(code, { client: client.client_id, params, expires: now() + 60 * 1000 });
+      const end = new URL(params.redirectUri);
+      end.searchParams.set('code', code);
+      if (params.state) end.searchParams.set('state', params.state);
       res.set('Cache-Control', 'no-store');
-      res.set('Content-Security-Policy', "default-src 'none'; form-action 'self'" + consentHost + "; frame-ancestors 'none'; base-uri 'none'");
       res.set('Referrer-Policy', 'no-referrer');
-      res.type('html').send('<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>授权 Gemini 工作区</title>' +
-        '<h1>授权 Gemini 工作区</h1><p>输入本机连接信息中的配对码。授权后，Gemini 仍只可访问你在面板中添加的项目。</p>' +
-        '<form method="post" action="/confirm"><input type="hidden" name="ticket" value="' + ticket +
-        '"><label>配对码 <input name="pairing" type="password" maxlength="80" required></label><button>授权连接</button></form></html>');
+      res.redirect(303, end.href);
     },
     async challengeForAuthorizationCode(client, code) { return getCode(client, code).params.codeChallenge; },
     async exchangeAuthorizationCode(client, code, _verifier, redirect, requestedResource) {
@@ -95,26 +95,48 @@ export function workspaceOAuth({ origin, pairing, testRedirect, storage }) {
       if (sessions.get(id)?.client === client.client_id) { sessions.delete(id); await save(); }
     },
   };
-  let count = 0, window = 0;
-  const confirm = (req, res) => {
-    res.set('Cache-Control', 'no-store');
-    res.set('Referrer-Policy', 'no-referrer');
-    if (now() - window >= 60000) { window = now(); count = 0; }
-    if (++count > 20) return res.status(429).send('Please wait before trying again.');
-    if (req.get('origin') !== new URL(origin).origin) return res.status(403).send('Invalid origin.');
-    prune(approvals);
-    prune(codes);
-    const ticket = req.body?.ticket;
-    const flow = approvals.get(ticket);
-    if (!flow || !equal(req.body?.pairing, pairing)) return res.status(403).send('配对码不正确或请求已过期。返回 Gemini 重试。');
-    approvals.delete(ticket);
-    if (codes.size >= 40) return res.status(429).send('Please wait before trying again.');
-    const code = random();
-    codes.set(code, { ...flow, expires: now() + 60 * 1000 });
-    const end = new URL(flow.params.redirectUri);
-    end.searchParams.set('code', code);
-    if (flow.params.state) end.searchParams.set('state', flow.params.state);
-    res.redirect(303, end.href);
+  const currentManual = () => {
+    const client = clients.get(selectedManual);
+    return client?.gemRelayManual === true ? client : undefined;
   };
-  return { provider, confirm, resource };
+  const manualClient = {
+    status() {
+      const client = currentManual();
+      return client && { redirectUri: client.redirect_uris[0] };
+    },
+    setup(value) {
+      const next = manualQueue.then(async () => {
+        const redirect = typeof value === 'string' ? value.trim() : '';
+        if (!geminiRedirect(redirect)) throw Error('请粘贴从 Gemini 复制的完整重定向 URI。');
+        const existing = [...clients.values()].find(client => client.gemRelayManual === true && client.redirect_uris[0] === redirect);
+        if (existing && existing.client_id === selectedManual) return;
+        if (!existing && [...clients.values()].filter(client => client.gemRelayManual === true).length >= 8)
+          throw Error('已达到手动客户端上限。请撤销旧 OAuth 授权后再生成。');
+        const client = existing ?? {
+          client_id: random(), client_secret: random(), client_secret_expires_at: 0,
+          client_name: 'GemRelay for Gemini', token_endpoint_auth_method: 'client_secret_post',
+          grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], scope: 'mcp',
+          redirect_uris: [redirect], gemRelayManual: true,
+        };
+        const previous = selectedManual;
+        if (!existing) clients.set(client.client_id, client);
+        selectedManual = client.client_id;
+        try { await save(); } catch (e) {
+          selectedManual = previous;
+          if (!existing) clients.delete(client.client_id);
+          throw e;
+        }
+      });
+      manualQueue = next.catch(() => {});
+      return next;
+    },
+    credential(field) {
+      const client = currentManual();
+      if (!client) throw Error('请先生成 OAuth 客户端。');
+      if (field === 'id') return client.client_id;
+      if (field === 'secret') return client.client_secret;
+      throw Error('未知的凭据类型。');
+    },
+  };
+  return { provider, resource, manualClient };
 }

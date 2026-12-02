@@ -101,7 +101,7 @@ const errorText = code => code === 'ERR_NGROK_105' || code === 'ERR_NGROK_4018'
   : code ? 'ngrok 返回 ' + code + '，请检查免费域名、账户和是否已有同名隧道。'
   : '隧道未连通，请核对 Authtoken、域名和网络后重试。';
 
-export function tunnelController({ folder, registry, change, vault, getBinary = getAgent, spawnAgent = spawn, probe = fetch }) {
+export function tunnelController({ folder, registry, change, vault, onToolCall, createExtensions, getBinary = getAgent, spawnAgent = spawn, probe = fetch }) {
   let active, state = { phase: 'offline', message: '桥接已停止' };
   const update = next => { state = next; change(next); };
   function close(run) {
@@ -111,9 +111,30 @@ export function tunnelController({ folder, registry, change, vault, getBinary = 
     run.child?.kill();
     run.server?.close();
     run.server?.closeAllConnections();
+    void run.extensions?.close().catch(() => {});
+  }
+  const getManualClient = () => {
+    if (state.phase !== 'online' || !active?.manualClient) throw Error('请先启动连接。');
+    return active.manualClient;
+  };
+  function activeDiagnostics() {
+    if (state.phase !== 'online' || !active) throw Error('请先启动连接。');
+    return active;
   }
   return {
     snapshot: () => state,
+    manualClientStatus: () => state.phase === 'online' ? active?.manualClient?.status() : undefined,
+    setupManualClient: redirect => getManualClient().setup(redirect),
+    manualCredential: field => getManualClient().credential(field),
+    diagnosticStatus: () => state.phase === 'online' && !!active?.diagnostics,
+    startDiagnostics() { activeDiagnostics().diagnostics = []; },
+    diagnosticText() {
+      const events = activeDiagnostics().diagnostics;
+      if (!events) throw Error('请先开始关联诊断。');
+      return ['GemRelay 关联诊断（仅请求阶段和结果）',
+        ...(events.length ? events.map(({ stage, method, status, reason }) =>
+          `${stage} · ${method} · ${status || '连接提前关闭'}${reason ? ' · ' + reason : ''}`) : ['尚未收到关联请求。'])].join('\n');
+    },
     async start(origin, token) {
       if (active) throw Error('已有连接任务。');
       if (!token) throw Error('请先保存 ngrok Authtoken。');
@@ -125,10 +146,17 @@ export function tunnelController({ folder, registry, change, vault, getBinary = 
         const agent = await getBinary(path.join(folder, 'ngrok'), run.abort.signal);
         run.abort.signal.throwIfAborted();
         const marker = randomBytes(16).toString('hex');
-        const pairing = randomBytes(24).toString('base64url');
         const storage = vault ? await vault(endpoint) : undefined;
+        run.extensions = createExtensions ? await createExtensions() : undefined;
+        if (run.abort.signal.aborted) await run.extensions?.close();
         run.abort.signal.throwIfAborted();
-        const app = createWorkspaceApp({ origin: endpoint, pairing, registry, health: marker, storage });
+        const app = createWorkspaceApp({ origin: endpoint, registry, health: marker, storage, onToolCall, extensions: run.extensions,
+          onManualClient: controls => { run.manualClient = controls; },
+          traceOAuth: event => {
+            if (!run.diagnostics) return;
+            if (run.diagnostics.length === 24) run.diagnostics.shift();
+            run.diagnostics.push(event);
+          } });
         const server = createServer({ requestTimeout: 25000, headersTimeout: 8000, maxHeaderSize: 16384 }, app);
         run.server = server;
         server.listen(0, '127.0.0.1');
@@ -158,7 +186,7 @@ export function tunnelController({ folder, registry, change, vault, getBinary = 
             const res = await probe(endpoint + '/healthz', { redirect: 'error',
               signal: AbortSignal.any([run.abort.signal, AbortSignal.timeout(3500)]) });
             if (res.ok && (await res.json()).instance === marker) {
-              if (active === run) update({ phase: 'online', message: '公网入口已通过验证', url: endpoint + '/mcp', pairing });
+              if (active === run) update({ phase: 'online', message: '公网入口已通过验证', url: endpoint + '/mcp' });
               return state;
             }
           } catch { /* registration or DNS propagation still in progress */ }

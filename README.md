@@ -2,21 +2,31 @@
 
 把本机的项目交给 Gemini 继续编辑，同时在桌面端管理哪些项目可读、可写。内置的 ngrok 集成使用账户分配的免费 HTTPS 域名；切换项目、更改权限和重启隧道都不需要换地址。
 
-## 架构
+## 工作原理
 
 <p align="center">
-  <img src="./assets/readme/architecture.svg" width="100%" alt="Gemini 经 ngrok HTTPS 隧道调用 GemRelay 的本机 MCP 桥；桥接服务按桌面端登记的项目 ID 和权限访问项目目录。">
+  <img src="./assets/readme/architecture.svg" width="100%" alt="Gemini 的请求经 ngrok 的 HTTPS 入口到达本机 GemRelay；授权通过后，可以读写共享项目、调用受支持的 Antigravity 工具，或读取 Skill 说明。">
 </p>
 
-Gemini 始终调用同一个由 ngrok 提供的 HTTPS `/mcp` 地址，完成 OAuth 配对后通过项目 ID 切换目录。GemRelay 每次调用都核对当前权限：默认只读，写入需在桌面端为该项目开启读写。Antigravity 的 MCP 和 Skill 仅在桌面端盘点，不经公网转发。
+**Gemini 发请求 → ngrok 转发 → 本机 GemRelay 验证授权并分发。** ngrok 提供 HTTPS 入口，OAuth 授权由 GemRelay 验证。
+
+- **读写共享项目**：用项目 ID 切换目录，不用换 MCP 地址。桌面面板可设置读写权限，默认只读；配置 FastCtx 后优先由它处理文件读写。
+- **调用 Antigravity 工具**：例如 Gemini 要查看 DBX 提供哪些能力，GemRelay 会向本机 DBX 获取工具列表。调用时，DBX 仍按自己的连接与权限执行。
+- **读取 Skill 说明**：Gemini 可以参考 Skill 的 `SKILL.md`，GemRelay 不会运行其中的脚本。
+
+调用统计和日志保留在本机，可在 GemRelay 桌面面板查看。
 
 ## 第一次使用
 
 1. 运行对应系统的桌面程序，进入 **连接设置**。
 2. 在 [ngrok Dashboard](https://dashboard.ngrok.com/) 获取免费 Dev Domain 和你的 Authtoken，在客户端保存。支持 `*.ngrok-free.app` 和 `*.ngrok-free.dev`。
 3. 返回 **连接概览 → 启动连接**。首次启动时，客户端从官方渠道下载并缓存当前架构的 ngrok CLI，不要求全局安装或执行终端命令。
-4. 在 Gemini 的关联应用中填入客户端复制的 `https://你的域名/mcp`，名称填 `GemRelay`，客户端 ID 和密钥留空。若浏览器显示 ngrok 提示页，点击继续；到达授权页后，再输入客户端复制的配对码。
+4. 从 **连接概览** 复制 MCP 地址，在 Gemini 的自定义关联应用中填入该地址。展开 **其他设置 → 复制重定向 URI**，回到 GemRelay 首页的 **连接说明与重定向**，粘贴并生成。之后直接复制 **客户端 ID** 和 **客户端密钥**，填回 Gemini 并确认关联。已有同一应用的凭据可以复用。若出现 ngrok 提示页，点击继续。
 5. 在面板里添加项目。让 Gemini 调用 `workspace_projects`，随后在每次文件操作里使用对应项目 ID。默认只读；升级读写需要在桌面端确认。
+
+客户端凭据只能在本机生成，公网入口不接受注册。系统有安全存储时，同一地址重启连接后可继续复制已有凭据；撤销授权会一并清除。
+
+如果提示“必须关联账号”，在 **连接设置 → 关联诊断** 点 **开始诊断**，回到 Gemini 重试一次，再点 **复制诊断**。报告只含请求阶段、方法、状态码和固定的错误分类，不含项目路径、请求参数或令牌。
 
 免费版有流量和请求额度。没有 Quick Tunnel 的两小时终止计时；机器和程序仍须在线。关闭窗口只隐藏界面，隧道在后台继续运行。托盘或 macOS 菜单栏可重新打开、停止连接或退出客户端；桌面不显示托盘时，从应用启动器再打开即可恢复原窗口。退出客户端或手动停止会关闭隧道。不默认随开机启动。
 
@@ -26,8 +36,17 @@ Gemini 始终调用同一个由 ngrok 提供的 HTTPS `/mcp` 地址，完成 OAu
 
 - `workspace_list` 和 `workspace_read` 操作本机登记的目录；`workspace_write` 只允许在读写项目中新增或替换受支持的 UTF-8 文本文件。写入已有文件时要提供读取返回的 revision。
 - 移除项目只撤销访问，不删除文件。权限每次调用重新读取；同一个目录及互相包含的目录不会重复共享。
-- 连接会经过 ngrok 和 Gemini。不要选择包含未获准外传的数据的目录；文件名和扩展名筛选不是秘密扫描器。终端、数据库、执行项目代码、Antigravity MCP 和 Skill 正文不经由此公网端口。**本机资源**是 Antigravity 盘点视图。
+- 连接会经过 ngrok 和 Gemini。不要选择不应外传的目录；文件名和扩展名筛选不是秘密扫描器。已配置 FastCtx 时，`workspace_read` 使用 FastCtx 读取，`workspace_write` 经 FastCtx 写入暂存文件再校验并提交；权限和 revision 检查仍由 GemRelay 执行。
 - 旧 Windows 面板可通过 **项目管理 → 导入旧清单** 导入 `antigravity-projects.json`，保留 ID，重新按只读登记。不同电脑的本地路径需要重新选择。
+
+## Antigravity MCP 与调用记录
+
+1. `antigravity_mcp_list` 列出本机配置及哪些服务可桥接。
+2. `antigravity_mcp_tools` 用服务 ID 查询原工具说明和参数结构，支持搜索与分页。
+3. `antigravity_mcp_call` 按发现的原名和参数调用。DBX 沿用本机 DBX 的连接和权限；FastCtx 调用需要登记的项目 ID 和相对文件路径。任意终端执行和不受支持的服务只保留在本机。
+4. `antigravity_skills_list` 和 `antigravity_skill_read` 查找、分段读取可桥接的 Skill 指令，不运行脚本。
+
+**调用统计**按实际工具调用和 Skill 指令读取计数；**调用日志**在本机保留最近 300 条结果，可按名称和成功/失败筛选。记录不含凭据、工具参数、结果或项目文件路径。更新已关联的 Gemini 应用后，如仍只显示旧工具，先尝试在 Gemini 开发者模式同步工具架构。
 
 ## 开发和打包
 
@@ -58,3 +77,5 @@ macOS Intel 使用 `darwin x64`，Linux ARM 使用 `linux arm64`。打包目录�
 账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。开源前请由项目所有者选择许可证。
 
 参考：[ngrok 免费版](https://ngrok.com/docs/pricing-limits/free-plan-limits) · [ngrok 服务条款](https://ngrok.com/tos) · [Electron 安全指南](https://www.electronjs.org/docs/latest/tutorial/security/)。
+
+修改应用图标时编辑 `assets/icons/gemrelay.svg`，再在有图形界面的环境运行 `npm run icons`，生成 Windows、macOS 和 Linux 使用的资源。日常打包直接使用仓库中已生成的文件。

@@ -1,9 +1,13 @@
+import { activityStats, activityLogs } from './activity.mjs';
+
 const api = window.studio;
 const $ = (selector, root = document) => root.querySelector(selector);
 const esc = value => String(value ?? '').replace(/[&<>"']/g, char =>
   ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[char]));
 const paths = {
-  orbit: '<circle cx="12" cy="12" r="3"/><path d="M3.6 16.8c-1.8-3.1 1-7.5 5.7-10.2s10.4-2.8 11.9 0-1.1 7.8-5.8 10.5-10 2.8-11.8-.3Z"/><path d="M8.3 3.8c3.3-1.2 7.2 2.1 8.7 7.3 1.5 5.1.2 10.2-3 11.1"/>',
+  chart: '<path d="M3 3v17h18M8 16v-4m5 4V8m5 8V5"/>',
+  log: '<rect x="4" y="3" width="16" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/>',
+  skill: '<path d="M11 3l2.5 5.5L19 11l-5.5 2.5L11 19l-2.5-5.5L3 11l5.5-2.5L11 3ZM19 16v6m-3-3h6"/>',
   layout: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M9 9v11"/>',
   folder: '<path d="M3 7a2 2 0 0 1 2-2h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
   layers: '<path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/>',
@@ -22,11 +26,11 @@ const paths = {
 const icon = (name, size = 18) => '<svg aria-hidden="true" width="' + size + '" height="' + size +
   '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + paths[name] + '</svg>';
 const navs = [['overview', '连接概览', 'layout'], ['projects', '项目管理', 'folder'],
-  ['resources', '本机资源', 'layers'], ['settings', '连接设置', 'gear']];
+  ['stats', '调用统计', 'chart'], ['logs', '调用日志', 'log'], ['resources', '本机资源', 'layers'], ['settings', '连接设置', 'gear']];
 const phases = { online: '已连接', offline: '未连接', starting: '连接中', error: '连接失败' };
-const state = { page: 'overview', projects: [], settings: {}, status: { phase: 'offline' }, resourceFilter: '', resourceTab: 'servers' };
+const state = { page: 'overview', projects: [], settings: {}, status: { phase: 'offline' }, resourceFilter: '', resourceTab: 'servers',
+  setupOpen: null, activity: null, logFilters: { query: '', outcome: 'all' } };
 let catalog, selected = '', timer;
-$('#brand-icon').innerHTML = icon('orbit', 26);
 
 function toast(text, bad = false) {
   const node = $('#toast');
@@ -46,6 +50,7 @@ function setPage(page) {
   $('#main').scrollTop = 0;
   $('#main').focus({ preventScroll: true });
   if (page === 'resources' && !catalog) void act(async () => { catalog = await api.resources(); if (state.page === 'resources') render(); });
+  if (page === 'stats' || page === 'logs') void act(refreshActivity);
 }
 function button(label, action, ico, cls = '', disabled = false) {
   return '<button type="button" class="button ' + cls + '" data-action="' + action + '"' +
@@ -83,18 +88,51 @@ function projectList() {
 function overview() {
   const configured = !!(state.tokenSaved && state.settings.origin);
   const live = state.status.phase === 'online', busy = state.status.phase === 'starting';
+  const manual = state.status.manualOAuth;
   const url = state.status.url || (state.settings.origin ? state.settings.origin + '/mcp' : '配置 ngrok 后显示固定地址');
-  const caption = live ? '可供 Gemini 调用' : state.settings.origin ? '地址已保存 · 尚未开放' : '等待 ngrok 配置';
+  const caption = live ? 'HTTPS 隧道在线 · 请在 Gemini 完成账号关联' : state.settings.origin ? '地址已保存 · 尚未开放' : '等待 ngrok 配置';
   return head('连接概览', '连接 Gemini 和你选择的本机项目。') +
     '<section class="connection"><div class="connection-core"><div class="kicker">PUBLIC ENDPOINT</div><div class="connection-heading"><h2>Gemini 入口</h2>' +
     pill(live ? 'green' : busy ? 'violet' : state.status.phase === 'error' ? 'red' : 'neutral', phases[state.status.phase]) + '</div>' +
     '<p class="endpoint-caption">' + esc(caption) + '</p><div class="endpoint" title="' + esc(url) + '"><code>' + esc(url) + '</code>' +
     '<button class="icon-button" data-action="copyUrl" title="复制连接地址" aria-label="复制连接地址"' + (!live ? ' disabled' : '') + '>' + icon('copy', 16) + '</button></div>' +
-    '<div class="hero-actions">' + (live || busy ? button('停止连接', 'stop', null, 'primary') :
+    '<div class="hero-actions">' + (live || busy ? button('停止连接', 'stop', null, 'secondary') :
       button(configured ? '启动连接' : '配置 ngrok', configured ? 'start' : 'settings', configured ? null : 'arrow', 'primary')) +
-    (live ? button('复制配对码', 'copyPairing', 'lock', 'secondary') : '') + '</div></div>' + diagram() +
+    (live && !manual ? button('设置客户端凭据', 'setupGemini', 'arrow', 'primary') : '') +
+    (live ? button('复制客户端 ID', 'copyClientId', 'copy', 'secondary', !manual) +
+      button('复制客户端密钥', 'copyClientSecret', 'lock', 'secondary', !manual) : '') + '</div></div>' + diagram() +
     '<div class="connection-foot"><span>' + icon('shield', 15) + ' OAuth 授权</span><span>ngrok 免费域名</span><span>' +
-    esc(state.status.phase === 'offline' && !configured ? '等待配置' : state.status.message) + '</span></div></section>' + projectList();
+    esc(state.status.phase === 'offline' && !configured ? '等待配置' : state.status.message) + '</span></div></section>' +
+    geminiAuth() + projectList();
+}
+function geminiAuth() {
+  const online = state.status.phase === 'online';
+  const manual = state.status.manualOAuth;
+  return '<details class="surface settings connect-setup" id="gemini-auth"' + ((state.setupOpen ?? !manual) ? ' open' : '') +
+    '><summary><span><strong>连接说明与重定向</strong><small>首次配置一次，之后复用同一地址和凭据</small></span>' +
+    '<span class="setup-state">' + pill(manual ? 'green' : 'neutral', manual ? '凭据已生成' : '首次配置') + '</span></summary>' +
+    '<div class="connect-guide"><ol><li>复制上方 MCP 地址，在 Gemini 的「关联应用」里添加自定义应用。</li>' +
+    '<li>展开「其他设置」，复制重定向 URI 并粘贴到下方，生成客户端凭据。</li>' +
+    '<li>把客户端 ID 和密钥填回 Gemini，确认关联并保存；之后在对话中用 <code>@GemRelay</code> 选择应用。</li></ol>' +
+    button('打开 Gemini 关联应用', 'gemini', 'external', 'secondary') + '</div>' +
+    '<form id="manual-oauth-form"><fieldset' + (online ? '' : ' disabled') + '>' +
+    '<label for="oauth-redirect">Gemini 重定向 URI</label><div class="redirect-input">' +
+    '<input id="oauth-redirect" name="redirect" type="url" required maxlength="1024" spellcheck="false" autocomplete="off" ' +
+    'placeholder="在 Gemini 的「其他设置」中点击「复制重定向 URI」" value="' + esc(manual?.redirectUri) + '">' +
+    '<button class="button ' + (manual ? 'secondary' : 'primary') + '" type="submit">生成客户端凭据</button></div>' +
+    '<p>' + (online ? '凭据只绑定此回调。请把密钥仅粘贴到 Gemini 的「其他设置」。' : '启动连接后即可生成或复制凭据。') + '</p>' +
+    '<div class="row-actions">' +
+    button('复制客户端 ID', 'copyClientId', 'copy', 'secondary', !manual) +
+    button('复制客户端密钥', 'copyClientSecret', 'lock', 'secondary', !manual) + '</div>' +
+    '</fieldset></form></details>';
+}
+function diagnosticCard() {
+  const active = state.status.diagnostics;
+  return '<section class="surface settings utility" id="oauth-diagnostics"><div><h2>关联诊断</h2><p>' +
+    (active ? '正在记录。到 Gemini 重试一次，再回来复制诊断。' : '只记录请求阶段、状态码和错误分类，不记录凭据。') +
+    '</p></div><div class="row-actions">' +
+    button(active ? '重新记录' : '开始诊断', 'startDiagnostics', null, 'secondary', state.status.phase !== 'online') +
+    button('复制诊断', 'copyDiagnostics', 'copy', 'secondary', !active) + '</div></section>';
 }
 function settings() {
   const active = ['online', 'starting'].includes(state.status.phase);
@@ -107,8 +145,9 @@ function settings() {
     (state.tokenSaved ? '已保存 · 留空保留' : '粘贴 ngrok Authtoken') + '"' + (!state.tokenSaved ? ' required' : '') +
     '><p>' + (state.persistent ? '令牌使用系统安全存储保存。' : '当前系统未启用安全存储，令牌只保留到本次退出。') + '</p>' +
     '<button class="button primary" type="submit">保存设置</button></fieldset></form></section>' +
-    '<section class="surface settings utility"><div><h2>Gemini 配对</h2><p>添加 HTTPS 地址时，OAuth 客户端 ID 和密钥留空；授权页再输入配对码。</p></div>' +
-    '<div class="row-actions">' + button('打开 Gemini', 'gemini', 'external', 'secondary') + button('撤销授权', 'revoke', null, 'quiet') +
+    diagnosticCard() +
+    '<section class="surface settings utility"><div><h2>连接凭据</h2><p>撤销会清除 OAuth 会话及手动客户端凭据。</p></div>' +
+    '<div class="row-actions">' + button('撤销授权', 'revoke', null, 'quiet') +
     button('清除 Authtoken', 'clearToken', null, 'quiet', !state.tokenSaved) + '</div></section>' +
     '<section class="surface settings utility"><div><h2>后台运行</h2><p>关闭窗口只隐藏界面，连接保持运行。用托盘菜单或重新打开客户端回到窗口。</p></div>' +
     button('退出客户端', 'quit', null, 'secondary') + '</section>' +
@@ -120,17 +159,42 @@ function resourceRows() {
   const entries = catalog[state.resourceTab].filter(v => !query || [v.name, v.source].some(x => x.toLowerCase().includes(query)));
   if (!entries.length) return '<div class="empty thin">没有匹配的本机资源。</div>';
   return '<div class="resources-list">' + entries.map(item => '<div class="resource-row"><span class="folder-icon">' +
-    icon(state.resourceTab === 'servers' ? 'layers' : 'orbit', 16) + '</span><span><strong>' + esc(item.name) + '</strong><small>' +
-    esc(item.description || (item.enabled === false ? '已在配置中停用' : item.transport || item.source)) + '</small></span><span class="inner-source">' +
+    icon(state.resourceTab === 'servers' ? 'layers' : 'skill', 16) + '</span><span><strong>' + esc(item.name) + '</strong><small>' +
+    esc(item.description || (item.enabled === false ? '已在配置中停用' :
+      item.transport ? item.transport + ' · ' + (item.available ? '可桥接' : '仅盘点') : item.source)) + '</small></span><span class="inner-source">' +
     esc(item.source) + '</span></div>').join('') + '</div>';
 }
 function resources() {
-  return head('本机资源', '查看 Antigravity MCP 和 Skills。这里只盘点，不通过公网转发。', button('刷新资源', 'refreshResources', null, 'secondary')) +
+  return head('本机资源', '查看 Antigravity 的 MCP 与 Skills。可桥接工具保留原有权限；Skill 只读取指令。', button('刷新资源', 'refreshResources', null, 'secondary')) +
     '<section class="surface"><div class="section-head"><div class="tabs">' + ['servers', 'skills'].map((kind, i) =>
       '<button data-resource="' + kind + '" class="' + (kind === state.resourceTab ? 'active' : '') + '">' +
       ['MCP 服务器', 'Skills'][i] + ' <span>' + (catalog?.[kind].length ?? '—') + '</span></button>').join('') +
     '</div><label class="search">' + icon('search', 15) + '<input id="resource-search" aria-label="搜索资源" placeholder="搜索名称或来源" value="' +
     esc(state.resourceFilter) + '"></label></div><div id="resource-results">' + resourceRows() + '</div></section>';
+}
+function activityContent() {
+  return state.page === 'stats' ? activityStats(state.activity, esc) : activityLogs(state.activity, state.logFilters, esc, pill);
+}
+function renderActivityContent() {
+  if ($('#activity-content')) $('#activity-content').innerHTML = activityContent();
+}
+async function refreshActivity() {
+  state.activity = await api.activity();
+  renderActivityContent();
+}
+function activityPage() {
+  const logs = state.page === 'logs';
+  const { query, outcome } = state.logFilters;
+  return '<div class="page-head activity-head"><h1>' + (logs ? '调用日志' : '调用统计') + '</h1><div class="row-actions">' +
+    (logs ? button('关联诊断', 'openDiagnostics', null, 'quiet') : '') +
+    button('刷新', 'refreshActivity', null, 'secondary') + '</div></div>' +
+    (logs ? '<div class="activity-toolbar"><label class="search">' + icon('search', 15) +
+      '<input id="activity-search" aria-label="搜索工具或 Skill" placeholder="搜索工具或 Skill" value="' + esc(query) + '"></label>' +
+      '<select id="activity-outcome" aria-label="按调用结果筛选">' +
+      [['all', '全部结果'], ['success', '成功'], ['failure', '失败']].map(([value, label]) =>
+        '<option value="' + value + '"' + (value === outcome ? ' selected' : '') + '>' + label + '</option>').join('') +
+      '</select><span>仅保留最近 ' + (state.activity?.logLimit ?? 300) + ' 条</span></div>' : '') +
+    '<div id="activity-content" class="activity-content">' + activityContent() + '</div>';
 }
 function render() {
   $('#navigation').innerHTML = navs.map(([id, label, img]) => '<button class="nav-button' + (id === state.page ? ' active' : '') +
@@ -139,7 +203,8 @@ function render() {
     esc(phases[state.status.phase]) + '</strong>';
   $('#platform').textContent = ({ win32: 'WINDOWS', darwin: 'MACOS', linux: 'LINUX' })[state.platform] ?? 'DESKTOP';
   $('#version').textContent = state.version ? 'v' + state.version : '';
-  $('#main').innerHTML = state.page === 'settings' ? settings() : state.page === 'resources' ? resources() :
+  $('#main').innerHTML = state.page === 'stats' || state.page === 'logs' ? activityPage() :
+    state.page === 'settings' ? settings() : state.page === 'resources' ? resources() :
     state.page === 'projects' ? head('项目管理', '按项目 ID 分配读写权限，切换项目不需要更换连接地址。',
       button('导入旧清单', 'import', null, 'secondary')) + projectList() : overview();
 }
@@ -175,6 +240,8 @@ function editProject(project) {
   dialog.showModal();
 }
 document.addEventListener('click', event => {
+  const setupSummary = event.target.closest('#gemini-auth > summary');
+  if (setupSummary) { state.setupOpen = !setupSummary.parentElement.open; return; }
   const target = event.target.closest('button');
   if (!target || target.disabled) return;
   const { action, page, copyId, select, edit, resource } = target.dataset;
@@ -190,6 +257,19 @@ document.addEventListener('click', event => {
   if (!action) return;
   if (action === 'quit') { modal('退出客户端？', 'ngrok 桥接会停止，Gemini 暂时访问不到本机项目。', '退出客户端', api.quit, true); return; }
   if (action === 'settings') { setPage('settings'); return; }
+  if (action === 'setupGemini') {
+    state.setupOpen = true;
+    if (state.page !== 'overview') setPage('overview');
+    if ($('#gemini-auth')) $('#gemini-auth').open = true;
+    $('#gemini-auth')?.scrollIntoView({ block: 'start' });
+    $('#oauth-redirect')?.focus({ preventScroll: true });
+    return;
+  }
+  if (action === 'openDiagnostics') {
+    setPage('settings');
+    $('#oauth-diagnostics')?.scrollIntoView({ block: 'start' });
+    return;
+  }
   if (action === 'revoke') { modal('撤销 Gemini 授权？', '连接将停止，现有 OAuth 会话会被清除。', '撤销授权', async () => {
     await api.revoke(); await refresh(); toast('已撤销授权。');
   }, true); return; }
@@ -202,10 +282,38 @@ document.addEventListener('click', event => {
     else if (action === 'start') { const next = await api.start(); if (next.phase === 'error') toast(next.message, true); }
     else if (action === 'stop') await api.stop();
     else if (action === 'refreshResources') { catalog = await api.resources(); if (state.page === 'resources') render(); }
-    else { await api.action(action); if (action.startsWith('copy')) toast(action === 'copyUrl' ? 'HTTPS 地址已复制。' : '配对码已复制，请勿转发。'); }
+    else if (action === 'refreshActivity') await refreshActivity();
+    else if (action === 'copyClientId' || action === 'copyClientSecret') {
+      const secret = action === 'copyClientSecret';
+      await api.copyManualCredential(secret ? 'secret' : 'id');
+      toast(secret ? '客户端密钥已复制，请仅粘贴到 Gemini。' : '客户端 ID 已复制。');
+    }
+    else if (action === 'startDiagnostics') {
+      await api.startDiagnostics();
+      state.status.diagnostics = true;
+      if ($('#oauth-diagnostics')) $('#oauth-diagnostics').outerHTML = diagnosticCard();
+      toast('诊断已开始，请到 Gemini 重试一次。');
+    }
+    else if (action === 'copyDiagnostics') { await api.copyDiagnostics(); toast('关联诊断已复制。'); }
+    else { await api.action(action); if (action === 'copyUrl') toast('HTTPS 地址已复制。'); }
   });
 });
 document.addEventListener('submit', event => {
+  if (event.target.id === 'manual-oauth-form') {
+    event.preventDefault();
+    const form = event.target;
+    const submit = form.querySelector('button[type="submit"]');
+    if (submit.disabled) return;
+    submit.disabled = true;
+    void act(async () => {
+      try {
+        await api.setupManualClient(new FormData(form).get('redirect'));
+        await refresh();
+        toast('客户端凭据已就绪。');
+      } finally { submit.disabled = false; }
+    });
+    return;
+  }
   if (event.target.id !== 'settings-form') return;
   event.preventDefault();
   void act(async () => {
@@ -215,10 +323,30 @@ document.addEventListener('submit', event => {
   });
 });
 document.addEventListener('input', event => {
+  if (event.target.id === 'activity-search') {
+    state.logFilters.query = event.target.value;
+    renderActivityContent();
+    return;
+  }
   if (event.target.id !== 'resource-search') return;
   state.resourceFilter = event.target.value;
   $('#resource-results').innerHTML = resourceRows();
 });
-api.onStatus(status => { state.status = status; if (state.page !== 'settings') render(); });
+document.addEventListener('change', event => {
+  if (event.target.id === 'activity-outcome') {
+    state.logFilters.outcome = event.target.value;
+    renderActivityContent();
+  }
+});
+setInterval(() => {
+  if ((state.page === 'stats' || state.page === 'logs') && !document.hidden) void act(refreshActivity);
+}, 4000);
+api.onStatus(status => {
+  state.status = status;
+  if (state.page !== 'settings') render();
+  else {
+    if ($('#oauth-diagnostics')) $('#oauth-diagnostics').outerHTML = diagnosticCard();
+  }
+});
 render();
 void act(refresh);

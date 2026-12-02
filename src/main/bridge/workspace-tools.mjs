@@ -107,7 +107,20 @@ async function readText(target) {
   } finally { await handle.close(); }
 }
 
-export function workspaceTools(registryFile) {
+export const workspaceToolNames = ['workspace_projects', 'workspace_list', 'workspace_read', 'workspace_write'];
+
+export async function authorizeWorkspaceFile(registryFile, projectId, relative, forWrite = false) {
+  const project = (await registry(registryFile)).find(item => item.id === projectId);
+  if (!project) halt('The project is unavailable. Use workspace_projects to get a project ID.');
+  if (forWrite && project.access !== 'write') halt('The project is read-only.');
+  const root = await projectRoot(project), parts = segments(relative);
+  if (!parts.length || !textFile(parts.at(-1))) halt('Use a project-relative path to a supported text file.');
+  const { target } = await resolveProjectPath(root, parts);
+  await readText(target); // Verify an eligible UTF-8 file before giving FastCtx a path.
+  return target;
+}
+
+export function workspaceTools(registryFile, onCall, backend) {
   let writes = Promise.resolve();
   async function get(id, write = false) {
     const match = (await registry(registryFile)).find(p => p.id === id);
@@ -125,11 +138,20 @@ export function workspaceTools(registryFile) {
   };
   return {
     register(mcp) {
-      mcp.registerTool('workspace_projects', {
+      const register = (name, options, run) => mcp.registerTool(name, options, async args => {
+        const started = performance.now();
+        const result = await run(args);
+        if (onCall) {
+          try { await onCall({ tool: name, success: !result.isError, durationMs: Math.round(performance.now() - started) }); }
+          catch { /* Local statistics must not affect workspace operations. */ }
+        }
+        return result;
+      });
+      register('workspace_projects', {
         description: 'List locally shared projects with IDs and current permissions. Use a project ID on each file operation.',
         inputSchema: z.strictObject({}), annotations: readonly,
       }, safe(async () => ({ projects: (await registry(registryFile)).map(({ id, name, access }) => ({ id, name, access })) })));
-      mcp.registerTool('workspace_list', {
+      register('workspace_list', {
         description: 'List one directory within a shared project. Relative paths use forward slashes; "." is the project root.',
         inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
           offset: z.number().int().min(0).max(10000).default(0) }), annotations: readonly,
@@ -151,7 +173,7 @@ export function workspaceTools(registryFile) {
         }
         return { projectId, directory, entries, nextOffset: offset + 100 < all.length ? offset + 100 : null };
       }));
-      mcp.registerTool('workspace_read', {
+      register('workspace_read', {
         description: 'Read a UTF-8 project file up to 128 KiB. The revision is required to replace an existing file.',
         inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema }), annotations: readonly,
       }, safe(async ({ projectId, path: name }) => {
@@ -159,9 +181,13 @@ export function workspaceTools(registryFile) {
         const parts = segments(name);
         if (!parts.length || !textFile(parts.at(-1))) halt('Only supported text files may be read.');
         const { target } = await resolveProjectPath(root, parts);
-        return { projectId, path: name, ...await readText(target) };
+        const verified = await readText(target);
+        if (!backend) return { projectId, path: name, ...verified };
+        const bytes = await backend.read(target, Buffer.byteLength(verified.content));
+        if (sha(bytes) !== verified.revision) halt('File changed during FastCtx read. Retry.');
+        return { projectId, path: name, content: decoder.decode(bytes), revision: verified.revision };
       }));
-      mcp.registerTool('workspace_write', {
+      register('workspace_write', {
         description: 'Create or replace a UTF-8 text file in a read/write project. Use the exact revision from workspace_read, or null for a new file. Parent directories must exist.',
         inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, content: z.string().max(maxBytes),
           revision: z.string().regex(/^[a-f0-9]{64}$/).nullable() }),
@@ -182,9 +208,16 @@ export function workspaceTools(registryFile) {
     if (bytes.length > maxBytes || bytes.includes(0)) halt('Use UTF-8 text up to 128 KiB.');
     const { target, info } = await resolveProjectPath(root, parts, true);
     if ((info ? (await readText(target)).revision : null) !== revision) halt('File revision changed. Read it again before writing.');
-    const tmp = path.join(path.dirname(target), '.agy-staging-' + randomBytes(12).toString('hex'));
+    const marker = 'gemrelay-stage-' + randomBytes(12).toString('hex');
+    const tmp = path.join(path.dirname(target), '.' + marker + '.txt');
     try {
-      await writeFile(tmp, bytes, { flag: 'wx', mode: info ? (info.mode & 0o777) : 0o600 });
+      const mode = info ? (info.mode & 0o777) : 0o600;
+      if (backend) {
+        const eol = content.includes('\r\n') ? '\r\n' : '\n';
+        await writeFile(tmp, marker + eol + (content.endsWith('\n') ? '' : 'end-' + marker), { flag: 'wx', mode });
+        await backend.writeStage(tmp, marker, content);
+        if ((await readText(tmp)).revision !== sha(bytes)) halt('FastCtx did not preserve the requested bytes. No workspace file was changed.');
+      } else await writeFile(tmp, bytes, { flag: 'wx', mode });
       const currentRoot = (await get(projectId, true)).root;
       if (currentRoot !== root) halt('The project directory changed before saving.');
       const current = await resolveProjectPath(root, parts, true);

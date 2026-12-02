@@ -1,72 +1,90 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 560" role="img" aria-labelledby="title description">
-  <title id="title">GemRelay 架构：从 Gemini 到本机项目</title>
-  <desc id="description">Gemini 通过 ngrok 的 HTTPS 地址调用本机 MCP 桥。桌面面板管理项目清单，桥接服务在 OAuth 验证后按项目 ID 与当前读写权限访问登记的目录。实线为调用路径，虚线为权限检查。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 704" role="img" aria-labelledby="title description">
+  <title id="title">Gemini 怎么接力本机项目？</title>
+  <desc id="description">Gemini 把请求发到 ngrok 的 HTTPS 入口；ngrok 将请求送到你电脑上的 GemRelay，由它验证 OAuth 授权。验证后，GemRelay 可以按项目权限读写共享项目、转发给 DBX 等受支持的 Antigravity 工具，或读取 Skill 说明而不运行脚本。桌面面板管理项目读写权限，统计和日志保留在本机。</desc>
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto">
-      <path d="m1 0 8 5-8 5Z" fill="#b8baff"/>
-    </marker>
-    <marker id="local-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4" markerHeight="4" orient="auto">
-      <path d="m1 0 8 5-8 5Z" fill="#8fd6bd"/>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="4.5" markerHeight="4.5" orient="auto">
+      <path d="m1 0 8 5-8 5Z" fill="#c5c6ff"/>
     </marker>
   </defs>
 
-  <rect x="0.5" y="0.5" width="1199" height="559" rx="25" fill="#101421" stroke="#3b4160"/>
-  <rect x="451" y="125" width="695" height="358" rx="20" fill="#171d2e" stroke="#4a557a" stroke-width="1.5"/>
-  <path d="M54 106h1092" stroke="#343c57"/>
+  <rect x="0.5" y="0.5" width="1199" height="703" rx="25" fill="#101421" stroke="#3b4160"/>
+  <path d="M54 112h1092" stroke="#343c57"/>
+  <rect x="418" y="134" width="728" height="534" rx="20" fill="#171d2e" stroke="#4a557a" stroke-width="1.5"/>
 
-  <g font-family="system-ui, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif">
-    <rect x="54" y="38" width="48" height="48" rx="12" fill="#252847"/>
-    <g transform="translate(62 46) scale(1.33)" fill="none" stroke="#b8baff" stroke-width="1.45" stroke-linecap="round">
-      <circle cx="12" cy="12" r="3"/>
-      <path d="M3.6 16.8c-1.8-3.1 1-7.5 5.7-10.2s10.4-2.8 11.9 0-1.1 7.8-5.8 10.5-10 2.8-11.8-.3ZM8.3 3.8c3.3-1.2 7.2 2.1 8.7 7.3 1.5 5.1.2 10.2-3 11.1"/>
-    </g>
-    <text x="120" y="75" fill="#f2f4ff" font-size="40" font-weight="700">GemRelay 架构</text>
-    <text x="1146" y="72" text-anchor="end" fill="#bfc8e2" font-size="22">从 Gemini 到本机项目</text>
-    <text x="54" y="158" fill="#bfc8e2" font-size="22" font-weight="650">外部服务</text>
-    <text x="483" y="158" fill="#bfc8e2" font-size="22" font-weight="650">本机 · GemRelay</text>
-
-    <g fill="#1d2438" stroke="#414c70" stroke-width="1.5">
-      <rect x="54" y="181" width="320" height="103" rx="14"/>
-      <rect x="54" y="341" width="320" height="112" rx="14"/>
-      <rect x="483" y="181" width="257" height="103" rx="14"/>
-      <rect x="837" y="181" width="277" height="103" rx="14"/>
-      <rect x="483" y="341" width="257" height="112" rx="14" fill="#24274a" stroke="#8388cd"/>
-      <rect x="837" y="341" width="277" height="112" rx="14"/>
-    </g>
-
-    <g fill="none" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-      <g stroke="#b8baff" marker-end="url(#arrow)">
-        <path d="M85 285v53"/>
-        <path d="M375 397h105"/>
-        <path d="M741 397h93"/>
+  <g font-family="system-ui, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif">
+    <!-- gemrelay-icon:start -->
+    <svg x="54" y="38" width="48" height="48" viewBox="0 0 64 64" aria-hidden="true">
+      <defs>
+        <linearGradient id="relay-tile" x1="0" y1="0" x2="1" y2="1" gradientUnits="objectBoundingBox">
+          <stop stop-color="#8275ff"/>
+          <stop offset=".50" stop-color="#604cdf"/>
+          <stop offset="1" stop-color="#3a278d"/>
+        </linearGradient>
+      </defs>
+      <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#relay-tile)"/>
+      <rect x="2.75" y="2.75" width="58.5" height="58.5" rx="14.25" fill="none" stroke="#d9d2ff" stroke-opacity=".33" stroke-width="1.5"/>
+      <g id="relay-mark">
+        <path transform="translate(-.75 -.75)" d="M14 29 25 18a10 10 0 0 1 7-3h6a5 5 0 0 1 3.5 1.5L48 23l-7.5 7.5-5.6-5.6h-3.4L21 36z" fill="#fcfaff"/>
+        <path transform="translate(.75 .75)" d="M50 35 39 46a10 10 0 0 1-7 3h-6a5 5 0 0 1-3.5-1.5L16 41l7.5-7.5 5.6 5.6h3.4L43 28z" fill="#d1d8ff"/>
       </g>
-      <path d="M741 231h93" stroke="#8fd6bd" marker-end="url(#local-arrow)"/>
-      <path d="M975 285v28H611v25" stroke="#8fd6bd" stroke-dasharray="5 6" marker-end="url(#local-arrow)"/>
-    </g>
-    <text x="102" y="318" fill="#b8baff" font-size="20" font-family="ui-monospace, Consolas, monospace">HTTPS /mcp</text>
-
-    <g fill="#f2f4ff" font-size="30" font-weight="700">
-      <text x="78" y="226">Gemini</text>
-      <text x="78" y="387">ngrok</text>
-      <text x="507" y="226">桌面面板</text>
-      <text x="861" y="226">项目清单</text>
-      <text x="507" y="387">MCP 桥</text>
-      <text x="861" y="387">项目目录</text>
-    </g>
-    <g fill="#bfc8e2" font-size="21">
-      <text x="78" y="258">关联应用 · 发起工具调用</text>
-      <text x="78" y="422">固定 HTTPS 地址 · 隧道</text>
-      <text x="507" y="258">添加项目、设置权限</text>
-      <text x="861" y="258">项目 ID · 目录 · 权限</text>
-      <text x="507" y="422">OAuth 2.0 · 仅本机监听</text>
-      <text x="861" y="422">默认只读 · 可授予写入</text>
+    </svg>
+    <!-- gemrelay-icon:end -->
+    <text x="120" y="77" fill="#f2f4ff" font-size="44" font-weight="700">Gemini 怎么接力本机项目？</text>
+    <g fill="#bfc8e2" font-size="28" font-weight="650">
+      <text x="54" y="173">外部服务</text>
+      <text x="446" y="173">你的电脑</text>
     </g>
 
-    <g font-size="19" fill="#cbd3ec">
-      <path d="M54 518h32" stroke="#b8baff" stroke-width="2.5" stroke-linecap="round"/>
-      <text x="98" y="525">工具调用</text>
-      <path d="M227 518h32" stroke="#8fd6bd" stroke-width="2.5" stroke-dasharray="5 6" stroke-linecap="round"/>
-      <text x="271" y="525">逐次核对权限</text>
+    <g id="request-flow" fill="none" stroke="#c5c6ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M718 396h34M752 252v288"/>
+      <g marker-end="url(#arrow)">
+        <path d="M102 304v32"/>
+        <path d="M356 396h86"/>
+        <path d="M752 252h44"/>
+        <path d="M752 396h44"/>
+        <path d="M752 540h44"/>
+      </g>
+      <circle cx="752" cy="396" r="5" fill="#c5c6ff" stroke="none"/>
+    </g>
+
+    <g id="entry-and-relay" stroke-width="1.5">
+      <rect x="54" y="200" width="302" height="104" rx="14" fill="#1d2438" stroke="#414c70"/>
+      <rect x="54" y="344" width="302" height="104" rx="14" fill="#1d2438" stroke="#414c70"/>
+      <rect x="446" y="344" width="272" height="104" rx="14" fill="#29294e" stroke="#8e92df"/>
+      <g fill="#f2f4ff" font-size="38" font-weight="700">
+        <text x="78" y="246">Gemini</text>
+        <text x="78" y="390">ngrok</text>
+        <text x="470" y="390">GemRelay</text>
+      </g>
+      <g fill="#cbd3ec" font-size="24">
+        <text x="78" y="281">发出任务请求</text>
+        <text x="78" y="425">提供 HTTPS 入口</text>
+        <text x="470" y="425">验证授权、分发请求</text>
+      </g>
+    </g>
+
+    <g id="local-destinations">
+      <g fill="#1d2438" stroke="#414c70" stroke-width="1.5">
+        <rect x="802" y="200" width="318" height="104" rx="14"/>
+        <rect x="802" y="344" width="318" height="104" rx="14"/>
+        <rect x="802" y="488" width="318" height="104" rx="14"/>
+      </g>
+      <g fill="#f2f4ff" font-size="36" font-weight="700">
+        <text x="826" y="246">读写共享项目</text>
+        <text x="826" y="390">调用本机工具</text>
+        <text x="826" y="534">读取 Skill 说明</text>
+      </g>
+      <g fill="#cbd3ec" font-size="24">
+        <text x="826" y="281">按项目读写权限</text>
+        <text x="826" y="425">Antigravity · 如 DBX</text>
+        <text x="826" y="569">只读说明，不运行脚本</text>
+      </g>
+    </g>
+
+    <g id="desktop-controls">
+      <path d="M446 614h674" stroke="#414c70"/>
+      <text x="446" y="647" fill="#f2f4ff" font-size="26" font-weight="700">桌面面板</text>
+      <text x="574" y="647" fill="#bfc8e2" font-size="24">设置项目权限 · 在本机查看统计和日志</text>
     </g>
   </g>
 </svg>

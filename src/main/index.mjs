@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Notification, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, safeStorage, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { realpath, readFile, mkdir, writeFile, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -7,6 +7,9 @@ import { discover } from './bridge/discovery.mjs';
 import { localStore, store } from './storage.mjs';
 import { tunnelController } from './ngrok.mjs';
 import { createStudioTray } from './tray.mjs';
+import { iconPath } from './icons.mjs';
+import { localActivity } from './activity.mjs';
+import { upstreamHub, upstreamAvailable } from './bridge/upstream.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const page = pathToFileURL(path.join(root, '../renderer/index.html')).href;
@@ -27,7 +30,7 @@ let win, tunnel, tray, backgroundNote, token = '', persistent, quitting = false,
 const official = {
   ngrok: 'https://dashboard.ngrok.com/',
   terms: 'https://ngrok.com/tos',
-  gemini: 'https://gemini.google.com/',
+  gemini: 'https://gemini.google.com/customize/connectors',
 };
 
 function vaultFile(file) {
@@ -53,6 +56,7 @@ function vaultFile(file) {
 async function boot() {
   const folder = app.getPath('userData');
   const data = await localStore(folder);
+  const activity = await localActivity(folder);
   persistent = (await safeStorage.isAsyncEncryptionAvailable().catch(() => false)) && (process.platform !== 'linux' ||
     ![undefined, 'basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend?.()));
   const ownToken = persistent && vaultFile(path.join(folder, 'ngrok-token.vault'));
@@ -63,9 +67,14 @@ async function boot() {
     tray?.update(state.phase);
     if (win && !win.isDestroyed()) win.webContents.send('studio:status', publicState(state));
   };
-  const publicState = ({ phase, message, url }) => ({ phase, message, url });
+  const publicState = ({ phase, message, url }) => ({
+    phase, message, url, manualOAuth: tunnel.manualClientStatus(), diagnostics: tunnel.diagnosticStatus(),
+  });
   const qaTransport = qa ? (await import('../../tests/desktop-tunnel.mjs')).fixtureTransport() : undefined;
-  tunnel = tunnelController({ folder, registry: data.registry, change, ...qaTransport?.options, vault: oauth ? async origin => {
+  const writeClipboard = qaTransport?.writeClipboard ?? (text => clipboard.writeText(text));
+  tunnel = tunnelController({ folder, registry: data.registry, change, onToolCall: activity.record,
+    createExtensions: !qa && !review ? () => upstreamHub({ registry: data.registry }) : undefined,
+    ...qaTransport?.options, vault: oauth ? async origin => {
     const generation = oauthGeneration;
     let prior;
     try { const old = JSON.parse(await oauth.load() ?? '{}'); if (old.origin === origin) prior = old.state; }
@@ -81,15 +90,11 @@ async function boot() {
       if (!url) throw Error('请先启动连接。');
       clipboard.writeText(url); return;
     }
-    if (action === 'copyPairing') {
-      const pairing = tunnel.snapshot().pairing;
-      if (!pairing) throw Error('请先启动连接。');
-      clipboard.writeText(pairing); return;
-    }
     if (Object.hasOwn(official, action)) await shell.openExternal(official[action]);
     else throw Error('未知操作。');
   };
   const handlers = {
+    activity: () => activity.snapshot(),
     async snapshot() {
       return { projects: await data.projects(), settings: await data.getSettings(), tokenSaved: !!token,
         persistent, status: publicState(tunnel.snapshot()), platform: process.platform, version: app.getVersion() };
@@ -122,6 +127,10 @@ async function boot() {
     },
     async clearToken() { tunnel.stop(); if (ownToken) await ownToken.clear(); token = ''; },
     async revoke() { oauthGeneration++; tunnel.stop(); if (oauth) await oauth.clear(); },
+    setupManualClient: redirect => tunnel.setupManualClient(redirect),
+    copyManualCredential: field => { writeClipboard(tunnel.manualCredential(field)); },
+    startDiagnostics: () => { tunnel.startDiagnostics(); },
+    copyDiagnostics: () => { writeClipboard(tunnel.diagnosticText()); },
     async start() {
       if (review) throw Error('隔离走查不连接公网。');
       const { origin } = await data.getSettings();
@@ -132,8 +141,9 @@ async function boot() {
     action: request,
     async resources() {
       const cat = await discover();
-      return { servers: [...cat.servers.values()].map(({ id, name, source, transport, enabled }) =>
-        ({ id, name, source, transport, enabled })),
+      return { servers: [...cat.servers.values()].map(item =>
+        ({ id: item.id, name: item.name, source: item.source, transport: item.transport,
+          enabled: item.enabled, available: upstreamAvailable(item) })),
         skills: [...cat.skills.values()].map(({ id, name, source, description }) => ({ id, name, source, description })),
         warnings: cat.warnings.length };
     }
@@ -158,8 +168,10 @@ async function boot() {
 }
 
 async function createWindow() {
+  if (process.platform === 'darwin' && !app.isPackaged) app.dock?.setIcon(nativeImage.createFromPath(iconPath('gemrelay.png')));
   win = new BrowserWindow({ width: 1160, height: 790, minWidth: 880, minHeight: 640, show: false,
     backgroundColor: '#0d101b', title: 'GemRelay',
+    ...(process.platform !== 'darwin' ? { icon: nativeImage.createFromPath(iconPath('gemrelay.png')) } : {}),
     titleBarStyle: 'hidden',
     ...(process.platform === 'darwin' ? { trafficLightPosition: { x: 15, y: 14 } }
       : { titleBarOverlay: { color: '#0d101b', symbolColor: '#b6bdd4', height: 42 } }),

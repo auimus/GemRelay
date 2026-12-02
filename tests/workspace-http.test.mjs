@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWorkspaceApp } from '../src/main/bridge/workspace-http.mjs';
 
-test('OAuth pairing and project permissions are enforced on one stable MCP endpoint', async t => {
+test('confidential OAuth and project permissions are enforced on one stable MCP endpoint', async t => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), 'unified-ws-http-')));
   const one = path.join(base, 'one'), two = path.join(base, 'two'), outside = path.join(base, 'outside');
   await Promise.all([mkdir(one), mkdir(two), mkdir(outside)]);
@@ -33,14 +33,15 @@ test('OAuth pairing and project permissions are enforced on one stable MCP endpo
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     await rm(base, { recursive: true });
   });
-  const origin = 'http://127.0.0.1:' + server.address().port;
-  const redirect = origin + '/test-return';
-  const pairing = 'local-fixture-only';
-  let savedOAuth;
+  const loopback = 'http://127.0.0.1:' + server.address().port;
+  const origin = 'https://fixture.ngrok-free.dev';
+  const redirect = 'https://oauth-redirect.googleusercontent.com/r/custom-mcp-fixture';
+  let savedOAuth, controls;
   const storage = { load: () => savedOAuth, save: v => { savedOAuth = structuredClone(v); } };
-  const appConfig = { origin, pairing, registry, testRedirect: redirect };
+  const trace = [];
+  const appConfig = { origin, registry, traceOAuth: event => trace.push(event), onManualClient: client => { controls = client; } };
   handler = createWorkspaceApp({ ...appConfig, storage });
-  const go = (where, options) => fetch(origin + where, { ...options, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const go = (where, options) => fetch(loopback + where, { ...options, redirect: 'manual', signal: AbortSignal.timeout(5000) });
   const postJson = (where, payload, extra = {}) => go(where, { method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extra },
     body: JSON.stringify(payload) });
@@ -48,27 +49,41 @@ test('OAuth pairing and project permissions are enforced on one stable MCP endpo
     headers: { 'content-type': 'application/x-www-form-urlencoded', ...extra }, body: new URLSearchParams(payload) });
   const unauthenticated = await postJson('/mcp', {});
   assert.equal(unauthenticated.status, 401);
-  assert.match(unauthenticated.headers.get('www-authenticate'), /oauth-protected-resource/);
-  assert.equal((await go('/.well-known/oauth-authorization-server')).status, 200);
-  assert.equal((await postJson('/register', { redirect_uris: ['https://not-allowed.example/return'] })).status, 400);
-  const client = await (await postJson('/register', { redirect_uris: [redirect],
-    token_endpoint_auth_method: 'client_secret_post', grant_types: ['authorization_code', 'refresh_token'],
-    response_types: ['code'] })).json();
-  assert.ok(client.client_secret);
+  const challengeHeader = unauthenticated.headers.get('www-authenticate');
+  assert.match(challengeHeader, /oauth-protected-resource\/mcp/);
+  assert.doesNotMatch(challengeHeader, /error=/);
+  const invalidBearer = await postJson('/mcp', {}, { authorization: 'Bearer invalid-fixture-token' });
+  assert.equal(invalidBearer.status, 401);
+  assert.match(invalidBearer.headers.get('www-authenticate'), /error="invalid_token"/);
+  const metadata = await go('/.well-known/oauth-protected-resource');
+  assert.equal(metadata.status, 200);
+  assert.deepEqual(await metadata.json(), await (await go('/.well-known/oauth-protected-resource/mcp')).json());
+  const authorizationMetadata = await go('/.well-known/oauth-authorization-server');
+  assert.equal(authorizationMetadata.status, 200);
+  assert.equal((await authorizationMetadata.json()).registration_endpoint, undefined);
+  assert.equal((await postJson('/register', { redirect_uris: [redirect], gemRelayManual: true })).status, 404);
+  assert.equal((await form('/confirm', {})).status, 404);
+  await controls.setup(redirect);
+  const client = { client_id: controls.credential('id'), client_secret: controls.credential('secret') };
   const verifier = 'V'.repeat(64), challenge = createHash('sha256').update(verifier).digest('base64url');
   const request = { client_id: client.client_id, redirect_uri: redirect, resource: origin + '/mcp',
     response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, state: 'fixture-state' };
-  const consent = await (await go('/authorize?' + new URLSearchParams(request))).text();
-  const ticket = consent.match(/name="ticket" value="([^"]+)/)?.[1];
-  assert.ok(ticket);
-  assert.equal((await form('/confirm', { ticket, pairing }, { origin: 'https://wrong.example' })).status, 403);
-  assert.equal((await form('/confirm', { ticket, pairing: 'wrong' }, { origin })).status, 403);
-  const confirm = await form('/confirm', { ticket, pairing }, { origin });
-  assert.equal(confirm.status, 303);
-  const cb = new URL(confirm.headers.get('location'));
-  assert.equal(cb.searchParams.get('state'), 'fixture-state');
+  const authorize = fields => go('/authorize?' + new URLSearchParams({ ...request, ...fields }));
+  assert.equal((await authorize({ redirect_uri: redirect + '-other' })).status, 400);
+  assert.equal((await authorize({ state: 's'.repeat(4097) })).status, 302);
+  assert.equal((await authorize({ resource: origin + '/other' })).status, 302);
+  assert.equal((await authorize({ code_challenge_method: 'plain' })).status, 302);
+  const longState = 'fixture-state.' + 's'.repeat(900);
+  const next = await authorize({ state: longState });
+  assert.equal(next.status, 303);
+  const cb = new URL(next.headers.get('location'));
+  assert.equal(cb.origin + cb.pathname, redirect);
+  assert.equal(cb.searchParams.get('state'), longState);
   const tokenFields = { grant_type: 'authorization_code', client_id: client.client_id, client_secret: client.client_secret,
     code: cb.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect };
+  const { client_secret: _secret, ...noSecret } = tokenFields;
+  assert.equal((await form('/token', noSecret)).status, 400);
+  assert.equal((await form('/token', { ...tokenFields, client_secret: 'wrong' })).status, 400);
   assert.equal((await form('/token', { ...tokenFields, code_verifier: 'W'.repeat(64) })).status, 400);
   const issued = await form('/token', tokenFields);
   assert.equal(issued.status, 200);
@@ -108,4 +123,11 @@ test('OAuth pairing and project permissions are enforced on one stable MCP endpo
   const revoked = await form('/revoke', { client_id: client.client_id, client_secret: client.client_secret, token: result.refresh_token });
   assert.equal(revoked.status, 200);
   assert.equal((await postJson('/mcp', {}, auth)).status, 401);
+  for (const [stage, status] of [['资源发现（根路径）', 200], ['客户端注册', 404], ['请求授权码', 303],
+    ['交换令牌', 200]]) assert.ok(trace.some(event => event.stage === stage && event.status === status));
+  for (const reason of ['OAuth state 超长', 'MCP 资源地址不匹配', '缺少或未使用 S256 PKCE'])
+    assert.ok(trace.some(event => event.status === 302 && event.reason === reason));
+  assert.ok(trace.every(event => ['stage,method,status', 'stage,method,status,reason'].includes(Object.keys(event).join(','))));
+  for (const secret of [client.client_secret, result.access_token, cb.searchParams.get('code'), 'fixture-state'])
+    assert.ok(!JSON.stringify(trace).includes(secret));
 });

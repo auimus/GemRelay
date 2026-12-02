@@ -35,7 +35,7 @@ test('ngrok session starts only after matching public health, disables inspect a
   await assert.rejects(instance.start(origin, ''));
   const online = await instance.start(origin, token);
   assert.equal(online.url, origin + '/mcp');
-  assert.ok(online.pairing);
+  assert.equal(online.pairing, undefined);
   assert.equal(online.phase, 'online');
   const cfg = await readFile(path.join(folder, 'ngrok-agent.yml'), 'utf8');
   assert.match(cfg, /web_addr: false/);
