@@ -7,6 +7,7 @@ const invoke = name => async (...args) => {
 contextBridge.exposeInMainWorld('studio', Object.freeze({
   snapshot: invoke('snapshot'), add: invoke('add'), import: invoke('import'), permission: invoke('permission'),
   activity: invoke('activity'),
+  checkForUpdate: invoke('checkForUpdate'),
   remove: invoke('remove'), copyId: invoke('copyId'), saveSettings: invoke('saveSettings'), clearToken: invoke('clearToken'),
   setupManualClient: invoke('setupManualClient'), copyManualCredential: invoke('copyManualCredential'),
   startDiagnostics: invoke('startDiagnostics'), copyDiagnostics: invoke('copyDiagnostics'),

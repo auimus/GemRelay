@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, Notification, safeStorage, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, nativeImage, net, Notification, safeStorage, shell } from 'electron';
 import { existsSync } from 'node:fs';
 import { realpath, readFile, mkdir, writeFile, lstat, unlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -10,6 +10,7 @@ import { createStudioTray } from './tray.mjs';
 import { iconPath } from './icons.mjs';
 import { localActivity } from './activity.mjs';
 import { upstreamHub, upstreamAvailable } from './bridge/upstream.mjs';
+import { createReleaseUpdates } from './updates.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const page = pathToFileURL(path.join(root, '../renderer/index.html')).href;
@@ -72,6 +73,11 @@ async function boot() {
   });
   const qaTransport = qa ? (await import('../../tests/desktop-tunnel.mjs')).fixtureTransport() : undefined;
   const writeClipboard = qaTransport?.writeClipboard ?? (text => clipboard.writeText(text));
+  const openExternal = qaTransport?.openExternal ?? (url => shell.openExternal(url));
+  const updates = createReleaseUpdates({ version: app.getVersion(), request: qaTransport?.requestUpdate ?? ((url, options) => {
+    if (review) throw Error('隔离走查不连接公网。');
+    return net.fetch(url, { ...options, cache: 'no-store' });
+  }) });
   tunnel = tunnelController({ folder, registry: data.registry, change, onToolCall: activity.record,
     createExtensions: !qa && !review ? () => upstreamHub({ registry: data.registry }) : undefined,
     ...qaTransport?.options, vault: oauth ? async origin => {
@@ -90,11 +96,13 @@ async function boot() {
       if (!url) throw Error('请先启动连接。');
       clipboard.writeText(url); return;
     }
-    if (Object.hasOwn(official, action)) await shell.openExternal(official[action]);
+    if (action === 'openUpdateRelease') await openExternal(updates.downloadPage());
+    else if (Object.hasOwn(official, action)) await openExternal(official[action]);
     else throw Error('未知操作。');
   };
   const handlers = {
     activity: () => activity.snapshot(),
+    checkForUpdate: () => updates.check(),
     async snapshot() {
       return { projects: await data.projects(), settings: await data.getSettings(), tokenSaved: !!token,
         persistent, status: publicState(tunnel.snapshot()), platform: process.platform, version: app.getVersion() };

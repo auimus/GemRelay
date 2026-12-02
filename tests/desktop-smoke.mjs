@@ -116,6 +116,22 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   await evalPage('document.querySelector("#oauth-diagnostics").scrollIntoView({block:"center"})');
   await wait(180);
   await fs.writeFile(path.join(root, 'manual-oauth.png'), (await win.webContents.capturePage()).toPNG());
+  await click('[data-page="updates"]');
+  await expect('document.querySelector("#update-status strong")?.textContent === "尚未检查"', 'update entry shows idle state');
+  assert.deepEqual(qaTransport.updateRequests(), []);
+  await click('[data-action="checkUpdates"]');
+  await expect('document.querySelector("#update-status strong")?.textContent === "暂无正式发布"', 'empty GitHub release list');
+  await click('[data-action="checkUpdates"]');
+  await expect('document.querySelector("#update-status strong")?.textContent === "发现新版本 v9.0.0"', 'new stable GitHub release');
+  await click('[data-action="openUpdateRelease"]');
+  assert.deepEqual(qaTransport.updateRequests(), [
+    'https://api.github.com/repos/auimus/GemRelay/releases/latest', 'https://api.github.com/repos/auimus/GemRelay/releases?per_page=1',
+    'https://api.github.com/repos/auimus/GemRelay/releases/latest',
+  ]);
+  assert.deepEqual(qaTransport.externalUrls(), ['https://github.com/auimus/GemRelay/releases/tag/v9.0.0']);
+  assert.equal(tunnel.snapshot().phase, 'online');
+  await wait(140);
+  await fs.writeFile(path.join(root, 'software-updates.png'), (await win.webContents.capturePage()).toPNG());
   await click('[data-page="overview"]');
   reopen();
   assert.ok(win.isVisible());
@@ -141,6 +157,7 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
     'PASS Manual Gemini OAuth: setup, separate copy actions, and no credentials exposed to renderer.\n' +
     'PASS OAuth diagnostics: opt-in, root discovery captured, query excluded from copied report.\n' +
     'PASS Overview setup, local analytics and log filter: authenticated real loopback tool calls render and can be filtered.\n' +
+    'PASS GitHub release check: starts only on request, distinguishes no release from an update, and opens a validated GitHub page without stopping the bridge.\n' +
     'PASS Windows desktop lifecycle: closing window hides UI without stopping the actual loopback MCP server, reopen preserves it, explicit stop shuts it down, explicit quit exits.\n');
   await click('#modal button[value="confirm"]');
 }

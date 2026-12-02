@@ -123,6 +123,9 @@ input::placeholder { color:#8793b5; opacity:1 }
 .utility { padding:17px 20px; display:flex; justify-content:space-between; align-items:center; gap:14px }
 .text-link { background:none; border:0; color:#bac1f0; font-size:12px; padding:4px 0; display:inline-flex; gap:4px; align-items:center }
 .settings-links { max-width:1120px; margin:auto }
+.update-version { color:#c8c8ff; white-space:nowrap; background:#242843; border:1px solid #34395c; border-radius:7px; padding:5px 9px }
+.update-panel { padding:18px 20px 20px; display:grid; gap:16px }
+.update-panel p { color:var(--muted); font-size:13px; margin:6px 0 0 }
 .search { background:#101525; border:1px solid #36415c; border-radius:7px; padding:0 8px; display:flex; align-items:center; color:var(--muted); max-width:230px }
 .search input { border:0; background:none; margin:0; height:33px }
 .tabs { display:flex; gap:6px }

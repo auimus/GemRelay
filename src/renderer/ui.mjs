@@ -16,6 +16,7 @@ const paths = {
   arrow: '<path d="M5 12h14m-6-6 6 6-6 6"/>',
   external: '<path d="M14 4h6v6m0-6-9 9m7 0v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5"/>',
   copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 4H6a2 2 0 0 0-2 2v10"/>',
+  download: '<path d="M12 3v11m-4-4 4 4 4-4M4 16v4h16v-4"/>',
   lock: '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>',
   search: '<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4 4"/>',
   shield: '<path d="M12 22s8-4 8-11V5l-8-3-8 3v6c0 7 8 11 8 11Z"/><path d="m8.5 12 2.2 2.2 4.8-5"/>',
@@ -26,10 +27,11 @@ const paths = {
 const icon = (name, size = 18) => '<svg aria-hidden="true" width="' + size + '" height="' + size +
   '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + paths[name] + '</svg>';
 const navs = [['overview', '连接概览', 'layout'], ['projects', '项目管理', 'folder'],
-  ['stats', '调用统计', 'chart'], ['logs', '调用日志', 'log'], ['resources', '本机资源', 'layers'], ['settings', '连接设置', 'gear']];
+  ['stats', '调用统计', 'chart'], ['logs', '调用日志', 'log'], ['resources', '本机资源', 'layers'],
+  ['settings', '连接设置', 'gear'], ['updates', '软件更新', 'download']];
 const phases = { online: '已连接', offline: '未连接', starting: '连接中', error: '连接失败' };
 const state = { page: 'overview', projects: [], settings: {}, status: { phase: 'offline' }, resourceFilter: '', resourceTab: 'servers',
-  setupOpen: null, activity: null, logFilters: { query: '', outcome: 'all' } };
+  setupOpen: null, activity: null, logFilters: { query: '', outcome: 'all' }, checkingUpdates: false, updateResult: null };
 let catalog, selected = '', timer;
 
 function toast(text, bad = false) {
@@ -153,6 +155,47 @@ function settings() {
     button('退出客户端', 'quit', null, 'secondary') + '</section>' +
     '<div class="settings-links"><button class="text-link" data-action="terms">ngrok 服务条款 ' + icon('external', 13) + '</button></div>';
 }
+function updateStatusContent() {
+  if (state.checkingUpdates) return '<strong>正在检查更新…</strong><p>正在读取 GitHub Releases。</p>';
+  const result = state.updateResult;
+  if (!result) return '<strong>尚未检查</strong><p>比较本机版本与 GitHub 上标记为最新的正式版。</p>';
+  const version = 'v' + esc(result.version);
+  const message = {
+    available: ['发现新版本 ' + version, '点击「查看发布页」查看更新说明并手动下载。'],
+    current: ['已是最新版本', 'GitHub 最新正式版：' + version + '。'],
+    ahead: ['本机版本较新', 'GitHub 最新正式版：' + version + '，无需降级。'],
+    unpublished: ['暂无正式发布', 'GitHub 还没有正式 Release，预发布版本不参与检查。'],
+    unreachable_repo: ['GitHub 仓库访问失败', '请在浏览器打开发布页，确认仓库仍可公开访问。'],
+    rate_limited: ['GitHub 查询频率受限', '请稍后重试，或直接打开发布页。'],
+    network_error: ['连接 GitHub 失败', '请检查网络或系统代理，再试一次。'],
+    invalid_release: ['发布版本号格式有误', 'GitHub 正式 Release 的标签应类似 v0.5.1。'],
+    invalid_version: ['当前版本号格式有误', '请从 GitHub 发布页获取正式版本。'],
+  }[result.status] ?? ['检查失败', 'GitHub 暂时没有返回有效结果，请稍后重试。'];
+  return '<strong>' + message[0] + '</strong><p>' + message[1] + '</p>';
+}
+function updatesPage() {
+  return head('软件更新', '从 GitHub 查看 GemRelay 的正式版本。') +
+    '<section class="surface"><div class="section-head"><div><h2>当前版本</h2><p>GitHub · auimus/GemRelay</p></div>' +
+    '<code class="update-version">' + (state.version ? 'v' + esc(state.version) : '—') + '</code></div>' +
+    '<div class="update-panel"><div id="update-status" role="status">' + updateStatusContent() + '</div><div class="row-actions">' +
+    button('检查更新', 'checkUpdates', 'download', 'primary', state.checkingUpdates || !state.version) +
+    button('查看发布页', 'openUpdateRelease', 'external', 'secondary') + '</div></div></section>' +
+    '<section class="surface utility"><div><h2>更新方式</h2><p>GemRelay 只检查版本；下载、替换和重启由你决定。</p></div></section>';
+}
+function paintUpdateStatus() {
+  const status = $('#update-status');
+  if (!status) return;
+  status.innerHTML = updateStatusContent();
+  $('[data-action="checkUpdates"]').disabled = state.checkingUpdates || !state.version;
+}
+async function checkUpdates() {
+  if (state.checkingUpdates) return;
+  state.checkingUpdates = true;
+  paintUpdateStatus();
+  try { state.updateResult = await api.checkForUpdate(); }
+  catch { state.updateResult = { status: 'error' }; }
+  finally { state.checkingUpdates = false; paintUpdateStatus(); }
+}
 function resourceRows() {
   if (!catalog) return '<div class="empty thin">正在读取 Antigravity 本机配置…</div>';
   const query = state.resourceFilter.toLowerCase().trim();
@@ -196,15 +239,18 @@ function activityPage() {
       '</select><span>仅保留最近 ' + (state.activity?.logLimit ?? 300) + ' 条</span></div>' : '') +
     '<div id="activity-content" class="activity-content">' + activityContent() + '</div>';
 }
+function renderBridgeStatus() {
+  $('#side-state').innerHTML = '<span class="status-dot ' + state.status.phase + '"></span><span>桥接状态</span><strong>' +
+    esc(phases[state.status.phase]) + '</strong>';
+}
 function render() {
   $('#navigation').innerHTML = navs.map(([id, label, img]) => '<button class="nav-button' + (id === state.page ? ' active' : '') +
     '" data-page="' + id + '"' + (id === state.page ? ' aria-current="page"' : '') + '>' + icon(img) + esc(label) + '</button>').join('');
-  $('#side-state').innerHTML = '<span class="status-dot ' + state.status.phase + '"></span><span>桥接状态</span><strong>' +
-    esc(phases[state.status.phase]) + '</strong>';
+  renderBridgeStatus();
   $('#platform').textContent = ({ win32: 'WINDOWS', darwin: 'MACOS', linux: 'LINUX' })[state.platform] ?? 'DESKTOP';
   $('#version').textContent = state.version ? 'v' + state.version : '';
   $('#main').innerHTML = state.page === 'stats' || state.page === 'logs' ? activityPage() :
-    state.page === 'settings' ? settings() : state.page === 'resources' ? resources() :
+    state.page === 'settings' ? settings() : state.page === 'updates' ? updatesPage() : state.page === 'resources' ? resources() :
     state.page === 'projects' ? head('项目管理', '按项目 ID 分配读写权限，切换项目不需要更换连接地址。',
       button('导入旧清单', 'import', null, 'secondary')) + projectList() : overview();
 }
@@ -283,6 +329,7 @@ document.addEventListener('click', event => {
     else if (action === 'stop') await api.stop();
     else if (action === 'refreshResources') { catalog = await api.resources(); if (state.page === 'resources') render(); }
     else if (action === 'refreshActivity') await refreshActivity();
+    else if (action === 'checkUpdates') await checkUpdates();
     else if (action === 'copyClientId' || action === 'copyClientSecret') {
       const secret = action === 'copyClientSecret';
       await api.copyManualCredential(secret ? 'secret' : 'id');
@@ -343,7 +390,8 @@ setInterval(() => {
 }, 4000);
 api.onStatus(status => {
   state.status = status;
-  if (state.page !== 'settings') render();
+  if (state.page === 'updates') renderBridgeStatus();
+  else if (state.page !== 'settings') render();
   else {
     if ($('#oauth-diagnostics')) $('#oauth-diagnostics').outerHTML = diagnosticCard();
   }

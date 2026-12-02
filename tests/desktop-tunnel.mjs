@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 // Use the real local MCP server but no ngrok binary or external network.
 export function fixtureTransport() {
   let address, stops = 0;
-  const copied = [];
+  const copied = [], updateRequests = [], externalUrls = [];
   return {
     options: {
       getBinary: async () => 'fixture-ngrok',
@@ -32,5 +32,14 @@ export function fixtureTransport() {
     stopped: () => stops,
     writeClipboard: text => copied.push(text),
     copied: () => copied,
+    async requestUpdate(url) {
+      updateRequests.push(url);
+      if (updateRequests.length === 1) return Response.json({}, { status: 404 });
+      if (url.endsWith('?per_page=1')) return Response.json([]);
+      return Response.json({ tag_name: 'v9.0.0', prerelease: false, draft: false, html_url: 'https://example.invalid/untrusted' });
+    },
+    updateRequests: () => updateRequests,
+    openExternal: async url => { externalUrls.push(url); },
+    externalUrls: () => externalUrls,
   };
 }

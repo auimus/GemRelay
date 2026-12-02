@@ -54,6 +54,12 @@ GemRelay 只在本机内存缓存工具清单和参数结构，有效期为 5 �
 
 升级后，如 Gemini 仍显示旧工具，在 **开发者模式 → Tool Schemas → Sync schema** 同步。GemRelay 随 MCP 握手提供与桌面版一致的图标，是否在自定义应用列表中显示由 Gemini 客户端决定。
 
+## 检查更新
+
+在桌面端打开 **软件更新 → 检查更新**，GemRelay 会匿名查询 [GitHub Releases](https://github.com/auimus/GemRelay/releases)，对比本机版本和最新正式版。草稿、预发布和 Actions 构建产物不参与检查。暂未发布正式版时，会明确显示「暂无正式发布」。
+
+发现新版后点 **查看发布页**，在浏览器阅读说明并手动下载对应系统的构建。检查不会自动下载、安装、关闭客户端或停止桥接，也不需要配置 GitHub 令牌。
+
 ## 开发和打包
 
 需要 Node.js 22.13+（CI 使用 Node.js 24）。运行时内置 Electron，不要求终端用户装 Node.js。
@@ -80,7 +86,7 @@ npm run pack -- linux x64
 
 macOS Intel 使用 `darwin x64`，Linux ARM 使用 `linux arm64`。打包目录为 `dist/`。如果从 Windows 为 Unix 系统生成归档，使用 `python scripts/portable-tar.py <构建目录> <输出.tar.gz>` 保留程序的可执行权限。当前发布流程不做代码签名、macOS 公证或自动发布；正式发 Release 前应配置供应链审查、签名和发布规则。
 
-账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。开源前请由项目所有者选择许可证。
+账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。仓库公开可读，尚未声明开源许可证。
 
 参考：[ngrok 免费版](https://ngrok.com/docs/pricing-limits/free-plan-limits) · [ngrok 服务条款](https://ngrok.com/tos) · [Electron 安全指南](https://www.electronjs.org/docs/latest/tutorial/security/)。
 
