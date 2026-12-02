@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, realpath, rm, link, symlink, writeFile, rename } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { createWorkspaceApp } from '../src/main/bridge/workspace-http.mjs';
+
+test('OAuth pairing and project permissions are enforced on one stable MCP endpoint', async t => {
+  const base = await realpath(await mkdtemp(path.join(tmpdir(), 'unified-ws-http-')));
+  const one = path.join(base, 'one'), two = path.join(base, 'two'), outside = path.join(base, 'outside');
+  await Promise.all([mkdir(one), mkdir(two), mkdir(outside)]);
+  const registry = path.join(base, 'projects.json');
+  const p1 = { id: 'p-aaaaaaaaaaaa', name: 'Alpha', path: one, access: 'read' };
+  const p2 = { id: 'p-bbbbbbbbbbbb', name: 'Beta', path: two, access: 'write' };
+  const save = async projects => {
+    const staging = registry + '.tmp';
+    await writeFile(staging, JSON.stringify({ version: 1, projects }));
+    await rename(staging, registry);
+  };
+  await save([p1, p2]);
+  await Promise.all([writeFile(path.join(one, 'README.md'), 'alpha'), writeFile(path.join(two, 'README.md'), 'beta'),
+    writeFile(path.join(outside, 'private-file.txt'), 'outside'), writeFile(path.join(two, '.env'), 'private')]);
+  await link(path.join(outside, 'private-file.txt'), path.join(two, 'hard.txt'));
+  await symlink(outside, path.join(two, 'linked-dir'), process.platform === 'win32' ? 'junction' : 'dir');
+  let handler;
+  const server = createServer((req, res) => handler(req, res));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(async () => {
+    await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
+    await rm(base, { recursive: true });
+  });
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  const redirect = origin + '/test-return';
+  const pairing = 'local-fixture-only';
+  let savedOAuth;
+  const storage = { load: () => savedOAuth, save: v => { savedOAuth = structuredClone(v); } };
+  const appConfig = { origin, pairing, registry, testRedirect: redirect };
+  handler = createWorkspaceApp({ ...appConfig, storage });
+  const go = (where, options) => fetch(origin + where, { ...options, redirect: 'manual', signal: AbortSignal.timeout(5000) });
+  const postJson = (where, payload, extra = {}) => go(where, { method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...extra },
+    body: JSON.stringify(payload) });
+  const form = (where, payload, extra) => go(where, { method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded', ...extra }, body: new URLSearchParams(payload) });
+  const unauthenticated = await postJson('/mcp', {});
+  assert.equal(unauthenticated.status, 401);
+  assert.match(unauthenticated.headers.get('www-authenticate'), /oauth-protected-resource/);
+  assert.equal((await go('/.well-known/oauth-authorization-server')).status, 200);
+  assert.equal((await postJson('/register', { redirect_uris: ['https://not-allowed.example/return'] })).status, 400);
+  const client = await (await postJson('/register', { redirect_uris: [redirect],
+    token_endpoint_auth_method: 'client_secret_post', grant_types: ['authorization_code', 'refresh_token'],
+    response_types: ['code'] })).json();
+  assert.ok(client.client_secret);
+  const verifier = 'V'.repeat(64), challenge = createHash('sha256').update(verifier).digest('base64url');
+  const request = { client_id: client.client_id, redirect_uri: redirect, resource: origin + '/mcp',
+    response_type: 'code', code_challenge_method: 'S256', code_challenge: challenge, state: 'fixture-state' };
+  const consent = await (await go('/authorize?' + new URLSearchParams(request))).text();
+  const ticket = consent.match(/name="ticket" value="([^"]+)/)?.[1];
+  assert.ok(ticket);
+  assert.equal((await form('/confirm', { ticket, pairing }, { origin: 'https://wrong.example' })).status, 403);
+  assert.equal((await form('/confirm', { ticket, pairing: 'wrong' }, { origin })).status, 403);
+  const confirm = await form('/confirm', { ticket, pairing }, { origin });
+  assert.equal(confirm.status, 303);
+  const cb = new URL(confirm.headers.get('location'));
+  assert.equal(cb.searchParams.get('state'), 'fixture-state');
+  const tokenFields = { grant_type: 'authorization_code', client_id: client.client_id, client_secret: client.client_secret,
+    code: cb.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect };
+  assert.equal((await form('/token', { ...tokenFields, code_verifier: 'W'.repeat(64) })).status, 400);
+  const issued = await form('/token', tokenFields);
+  assert.equal(issued.status, 200);
+  const result = await issued.json();
+  assert.equal((await form('/token', tokenFields)).status, 400);
+  const auth = { authorization: 'Bearer ' + result.access_token };
+  let id = 0;
+  const rpc = async (method, params) => {
+    const reply = await postJson('/mcp', { jsonrpc: '2.0', id: ++id, method, params }, auth);
+    assert.equal(reply.status, 200);
+    return (await reply.json()).result;
+  };
+  await rpc('initialize', { protocolVersion: '2025-11-25', capabilities: {},
+    clientInfo: { name: 'test', version: '0.1.0' } });
+  const run = (name, args = {}) => rpc('tools/call', { name, arguments: args });
+  const listed = await run('workspace_projects');
+  assert.deepEqual(listed.structuredContent.projects.map(x => x.id), [p1.id, p2.id]);
+  assert.ok(!JSON.stringify(listed).includes(base));
+  assert.equal((await run('workspace_read', { projectId: p1.id, path: 'README.md' })).structuredContent.content, 'alpha');
+  const previous = (await run('workspace_read', { projectId: p2.id, path: 'README.md' })).structuredContent.revision;
+  const write = { projectId: p2.id, path: 'README.md', content: 'beta edited', revision: previous };
+  assert.equal((await run('workspace_write', { ...write, projectId: p1.id })).isError, true);
+  for (const name of ['.env', '../one/README.md', 'hard.txt', 'linked-dir/private-file.txt', 'README.md:extra'])
+    assert.equal((await run('workspace_read', { projectId: p2.id, path: name })).isError, true);
+  assert.ok((await run('workspace_write', write)).structuredContent.reference);
+  assert.equal(await readFile(path.join(two, 'README.md'), 'utf8'), 'beta edited');
+  assert.equal((await run('workspace_write', write)).isError, true);
+  assert.ok((await run('workspace_write', { ...write, path: 'new.txt', revision: null })).structuredContent.reference);
+  await save([{ ...p2, access: 'read' }]);
+  assert.equal((await run('workspace_read', { projectId: p1.id, path: 'README.md' })).isError, true);
+  assert.equal((await run('workspace_write', { ...write, path: 'missing.txt', revision: null })).isError, true);
+  handler = createWorkspaceApp({ ...appConfig, storage });
+  const refreshed = await form('/token', { client_id: client.client_id, client_secret: client.client_secret,
+    grant_type: 'refresh_token', refresh_token: result.refresh_token });
+  assert.equal(refreshed.status, 200);
+  assert.equal((await refreshed.json()).refresh_token, result.refresh_token);
+  const revoked = await form('/revoke', { client_id: client.client_id, client_secret: client.client_secret, token: result.refresh_token });
+  assert.equal(revoked.status, 200);
+  assert.equal((await postJson('/mcp', {}, auth)).status, 401);
+});

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'; frame-src 'none'">
+  <meta name="color-scheme" content="dark">
+  <title>GemRelay</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script type="module" src="./ui.mjs"></script>
+</head>
+<body>
+  <header class="titlebar"><span>GemRelay</span><span class="title-separator">/</span><span class="muted">本机控制台</span></header>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="mark" id="brand-icon"></span><span><strong>GemRelay</strong><small>本机项目接力</small></span></div>
+      <div class="nav-label">控制台</div>
+      <nav id="navigation" aria-label="控制台"></nav>
+      <div class="side-bottom">
+        <div class="side-state" id="side-state"></div>
+        <div class="side-version"><span id="platform"></span><span id="version"></span></div>
+      </div>
+    </aside>
+    <main id="main" tabindex="-1" aria-live="off"></main>
+  </div>
+  <dialog id="modal" aria-labelledby="modal-title"></dialog>
+  <output id="toast" aria-live="polite"></output>
+</body>
+</html>

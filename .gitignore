@@ -1,0 +1,17 @@
+node_modules/
+dist/
+/bridge/
+coverage/
+.cache/
+*.log
+*.tmp
+.env
+.env.*
+*.vault
+ngrok-agent.yml
+antigravity-projects.json
+antigravity-access-plan.json
+settings.json
+**/ngrok.exe
+.DS_Store
+Thumbs.db

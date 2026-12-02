@@ -1,0 +1,38 @@
+name: Desktop
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  desktop:
+    name: ${{ matrix.platform }} / ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, platform: win32, arch: x64 }
+          - { os: macos-26, platform: darwin, arch: arm64 }
+          - { os: macos-26-intel, platform: darwin, arch: x64 }
+          - { os: ubuntu-24.04, platform: linux, arch: x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: npm run pack -- ${{ matrix.platform }} ${{ matrix.arch }}
+      - name: Archive portable app
+        shell: bash
+        run: tar -czf "GemRelay-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C dist .
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: GemRelay-${{ matrix.platform }}-${{ matrix.arch }}
+          path: GemRelay-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
