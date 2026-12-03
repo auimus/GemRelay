@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { randomBytes } from 'node:crypto';
-import { access, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { randomBytes, createHash } from 'node:crypto';
+import { lstat, readFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import path from 'node:path';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
@@ -70,9 +70,28 @@ export function unpackAgent(bytes, ext, name = binaryName) {
   throw Error('官方 ngrok 下载包格式不符合预期。');
 }
 
+export function agentDigest(bytes) {
+  return createHash('sha256').update(bytes).digest('hex');
+}
+
+// A locally recorded digest detects accidental or binary-only cache changes.
+// It is not an independent vendor signature or protection against a local attacker
+// capable of changing both the binary and the digest.
+export async function verifyAgentCache(target) {
+  try {
+    const info = await lstat(target);
+    const digestInfo = await lstat(target + '.sha256');
+    if (!info.isFile() || info.size < 4 || info.size > maxBytes ||
+        !digestInfo.isFile() || digestInfo.size !== 65) return false;
+    const expected = (await readFile(target + '.sha256', 'utf8')).trim();
+    return /^[a-f0-9]{64}$/.test(expected) &&
+      agentDigest(await readFile(target)) === expected;
+  } catch { return false; }
+}
+
 export async function getAgent(folder, signal) {
   const target = path.join(folder, binaryName);
-  try { await access(target); return target; } catch { /* download on first use */ }
+  if (await verifyAgentCache(target)) return target;
   const { url, ext } = artifact();
   let response, exe;
   try {
@@ -91,8 +110,18 @@ export async function getAgent(folder, signal) {
   } catch { throw Error('下载或验证 ngrok 失败，请检查网络后重试。'); }
   await mkdir(folder, { recursive: true, mode: 0o700 });
   const tmp = target + '.' + randomBytes(8).toString('hex') + '.tmp';
-  try { await writeFile(tmp, exe, { flag: 'wx', mode: 0o700 }); await rename(tmp, target); }
-  finally { await unlink(tmp).catch(() => {}); }
+  const digestTmp = tmp + '.sha256';
+  try {
+    await writeFile(tmp, exe, { flag: 'wx', mode: 0o700 });
+    await writeFile(digestTmp, agentDigest(exe) + '\n', { flag: 'wx', mode: 0o600 });
+    signal.throwIfAborted();
+    await rename(tmp, target);
+    await rename(digestTmp, target + '.sha256');
+    if (!await verifyAgentCache(target)) throw Error('ngrok 缓存完整性校验失败。');
+  } finally {
+    await unlink(tmp).catch(() => {});
+    await unlink(digestTmp).catch(() => {});
+  }
   return target;
 }
 
