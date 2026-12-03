@@ -10,6 +10,13 @@ const packages = await packager({
   dir: '.', name: 'GemRelay', appBundleId: 'com.antigravitybridge.studio',
   platform, arch, asar: true, prune: true, overwrite: true, out: 'dist',
   ...(iconFile ? { icon: fileURLToPath(new URL('../assets/icons/' + iconFile, import.meta.url)) } : {}),
-  ignore: [/^\/(?:\.git(?:hub|$)|dist|tests|scripts|bridge)(?:\/|$)/, /^\/(?:\.env|\.npmrc)/],
+  // Only ship application code, assets, package metadata, licenses and dependencies.
+  ignore: file => {
+    const relative = file.replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!relative) return false;
+    const first = relative.split('/')[0];
+    return !['src', 'assets', 'node_modules', 'package.json', 'LICENSE',
+      'THIRD-PARTY-NOTICES.txt'].includes(first);
+  },
 });
 console.log(packages.map(p => 'Built: ' + p).join('\n'));
