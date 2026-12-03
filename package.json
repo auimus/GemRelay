@@ -2,6 +2,7 @@
   "name": "antigravity-bridge",
   "productName": "GemRelay",
   "version": "0.5.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "src/main/index.mjs",
