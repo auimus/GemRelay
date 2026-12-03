@@ -86,8 +86,16 @@ npm run pack -- linux x64
 
 macOS Intel 使用 `darwin x64`，Linux ARM 使用 `linux arm64`。打包目录为 `dist/`。如果从 Windows 为 Unix 系统生成归档，使用 `python scripts/portable-tar.py <构建目录> <输出.tar.gz>` 保留程序的可执行权限。当前发布流程不做代码签名、macOS 公证或自动发布；正式发 Release 前应配置供应链审查、签名和发布规则。
 
-账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。仓库公开可读，尚未声明开源许可证。
+账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。GemRelay 采用 MIT 许可证。
 
 参考：[ngrok 免费版](https://ngrok.com/docs/pricing-limits/free-plan-limits) · [ngrok 服务条款](https://ngrok.com/tos) · [Electron 安全指南](https://www.electronjs.org/docs/latest/tutorial/security/)。
 
 修改应用图标时编辑 `assets/icons/gemrelay.svg`，再在有图形界面的环境运行 `npm run icons`，生成 Windows、macOS 和 Linux 使用的资源。日常打包直接使用仓库中已生成的文件。
+
+## 开源与免费
+
+GemRelay 本身完全免费，采用 [MIT License](./LICENSE)，允许商业使用、修改及再分发，须保留原版权及许可声明。第三方组件与服务遵循各自的许可证、额度和收费政策。
+
+Copyright (c) 2026 auimus
+
+当前发布流程不提供受信任的 Windows 发布者签名或 Apple Developer ID 签名及公证。请仅从官方 GitHub Releases 下载，并核对发布时提供的 SHA-256；不要全局关闭系统安全保护。
