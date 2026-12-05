@@ -2,7 +2,7 @@
 
 把本机的项目交给 Gemini 继续编辑，同时在桌面端管理哪些项目可读、可写。内置的 ngrok 集成使用账户分配的免费 HTTPS 域名；切换项目、更改权限和重启隧道都不需要换地址。
 
-[首次连接](#第一次使用) · [功能与使用指南](./docs/usage.md) · [多文件补丁示例](./docs/usage.md#多文件补丁先预览再应用) · [失败回滚与手动恢复](./docs/usage.md#失败回滚与手动恢复)
+[首次连接](#第一次使用) · [功能与使用指南](./docs/usage.md) · [文件搜索](./docs/usage.md#文件搜索) · [Git 审阅](./docs/usage.md#git-审阅) · [多文件补丁示例](./docs/usage.md#多文件补丁先预览再应用) · [失败回滚与手动恢复](./docs/usage.md#失败回滚与手动恢复)
 
 ## 工作原理
 
@@ -38,17 +38,23 @@
 
 **基础文件工具随 GemRelay 自带。** 只想让 Gemini 操作你选中的本机项目，不需要安装 Antigravity、FastCtx 或 Git。Antigravity MCP 和 Skill 是按需启用的扩展，不影响基础文件工具。
 
-例如直接在 Gemini 说：「读取 Demo 项目的 README.md 和 docs/guide.md，先展示你打算修改的内容，等我确认再应用。」可以先用 `workspace_projects` 选择项目，再用 `workspace_list` 列目录，或用 `workspace_read` 读取相对路径。`workspace_read` 支持按行读取，返回的 `revision` 始终对应完整文件。
+例如直接在 Gemini 说：「在已共享的项目里搜索 `createWorkspaceApp`，读取匹配位置附近的代码，先预览你打算怎么改。」Gemini 可以按下面的顺序处理：
+
+1. 用 `workspace_projects` 选择项目，再用 `workspace_search` 搜索字面文本，获取相对路径、行号和片段。不解释正则；扫描有预算，返回 `truncated: true` 时请缩小目录。搜索跳过不符合读取规则的文件。
+2. 用 `workspace_read` 传入可选的 `startLine` 和 `lineCount`，只读取相关行。返回的 `revision` 始终对应完整文件。
+3. 多文件变更默认用 `workspace_preview_changes`。先在 Gemini 中查看差异、删除项和移动目标，确认后再用 `workspace_apply_changes`。单文件接口仍保留：`workspace_patch` 默认只预览，`dryRun: false` 才写入；`workspace_write` 可新建文件或替换全文。
 
 **批量变更**每次限一个读写项目、最多 10 项。支持 `edit`（`path`、`revision`、`edits`）、`create`（`path`、`content`）、`delete`（`path`、`revision`）和 `move`（`path`、`to`、`revision`）。使用项目相对路径和 `workspace_read` 返回的完整文件版本；父目录须已存在，目标文件不得被覆盖，路径不得重复。预览有内容截断标记，`previewId` 仅在原 OAuth 授权和项目下有效，10 分钟后过期。建议在 Gemini 关联应用里把批量应用工具设为「始终询问」。
 
 若应用中途失败，GemRelay 会倒序还原它已经修改的文件。收到 `recovery_required` 时，先停止编辑，到本机 GemRelay 应用数据目录（与 `antigravity-projects.json` 同级）的 `.gemrelay-patch-recovery/<recoveryId>/` 查看 `manifest.recovery` 和对应的 `*.original` 备份；先与当前文件对比，再手动恢复，保留其他编辑器的改动。断电或进程被强制终止后不自动恢复。
 
-批量预览与失败回滚参考了 [Coding Tools MCP](https://github.com/xyTom/coding-tools-mcp) 的工作流，按 GemRelay 的项目权限模型独立实现。
+只知道文件名时，用 `workspace_files` 递归查找，例如 `**/*.ts`。改完后可用 `workspace_git_status` 查看暂存区和工作区的文本文件改动，再用 `workspace_git_diff` 查看一个已保存的文件与 Git `HEAD` 的差异。两者均只读、无需安装 Git、不启动子进程、不访问远端。Git 审阅要求共享目录本身是含实际 `.git` 目录的仓库根目录；普通文件夹、Git worktree 或子模块仍可正常使用文件工具。
+
+文件查找、Git 审阅、批量预览与失败回滚参考了 [Coding Tools MCP](https://github.com/xyTom/coding-tools-mcp) 的工作流，按 GemRelay 的项目权限模型独立实现。
 
 - `workspace_list` 和 `workspace_read` 操作本机登记的目录；`workspace_write` 只允许在读写项目中新增或替换受支持的 UTF-8 文本文件。写入已有文件时要提供读取返回的 revision。
 - 移除项目只撤销访问，不删除文件。权限每次调用重新读取；同一个目录及互相包含的目录不会重复共享。
-- 连接会经过 ngrok 和 Gemini。不要选择不应外传的目录；文件名和扩展名筛选不是秘密扫描器。批量变更始终由 GemRelay 原生处理。配置 FastCtx 后，旧的单文件读写接口可让它读取文件或写暂存文件，权限、版本和最终写入检查仍由 GemRelay 执行。
+- 连接会经过 ngrok 和 Gemini。不要选择不应外传的目录；文件名和扩展名筛选不是秘密扫描器。搜索和批量变更始终由 GemRelay 原生处理。配置 FastCtx 后，旧的单文件读写接口可让它读取文件或写暂存文件，权限、版本和最终写入检查仍由 GemRelay 执行。
 - 旧 Windows 面板可通过 **项目管理 → 导入旧清单** 导入 `antigravity-projects.json`，保留 ID，重新按只读登记。不同电脑的本地路径需要重新选择。
 
 ## Antigravity MCP 与调用记录

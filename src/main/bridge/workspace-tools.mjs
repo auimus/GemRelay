@@ -1,11 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { lstat, open, readFile, realpath, readdir, rename, unlink, writeFile } from 'node:fs/promises';
+import { lstat, open, opendir, readFile, realpath, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import { WorkspaceBatchConflict, workspaceBatch } from './workspace-batch.mjs';
+import { inspectGitDiff, inspectGitStatus } from './workspace-git.mjs';
 
 const maxBytes = 128 * 1024;
+const searchBudget = { entries: 2500, files: 256, bytes: 8 * 1024 * 1024, depth: 32 };
 const idSchema = z.string().regex(/^p-[a-f0-9]{12}$/);
 const pathSchema = z.string().min(1).max(1024);
 const lineNumber = z.number().int().min(1).max(maxBytes);
@@ -53,6 +55,12 @@ function segments(custom) {
 function textFile(name) {
   return textNames.test(name) || extensions.has(path.extname(name).slice(1).toLowerCase());
 }
+
+const allowedPath = name => {
+  const parts = name.split('/');
+  return name.length <= 1024 && parts.length <= 40 && parts.every(validSegment);
+};
+const visibleFile = name => allowedPath(name) && textFile(path.posix.basename(name));
 
 async function registry(file) {
   try {
@@ -200,8 +208,85 @@ async function prepareChange(root, { op, path: name, to, revision, edits, conten
   return { checks, steps: changed ? checks : [], summary: { ...summary, changed, resultingRevision } };
 }
 
+async function walkWorkspaceFiles(root, directory, visit) {
+  const base = segments(directory);
+  const start = await resolveProjectPath(root, base);
+  if (!start.info.isDirectory()) halt('Expected a directory.');
+  let entries = 0, skipped = 0, truncated = false;
+  async function walk(target, parts) {
+    const dir = await opendir(target);
+    for await (const item of dir) {
+      if (++entries > searchBudget.entries) return true;
+      if (!validSegment(item.name) || item.isSymbolicLink() ||
+          (!item.isDirectory() && (!item.isFile() || !textFile(item.name)))) continue;
+      const next = [...parts, item.name];
+      if (next.join('/').length > 1024) { skipped++; continue; }
+      if (next.length > searchBudget.depth) { truncated = true; continue; }
+      let resolved;
+      try { resolved = await resolveProjectPath(root, next); }
+      catch { skipped++; continue; }
+      if (resolved.info.isDirectory()) {
+        try { if (await walk(resolved.target, next)) return true; }
+        catch (error) {
+          if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(error.code)) throw error;
+          skipped++;
+        }
+        continue;
+      }
+      if (await visit(resolved, next, base.length)) return true;
+    }
+    return false;
+  }
+  const stopped = await walk(start.target, base);
+  return { skipped, truncated: stopped || truncated };
+}
+
+async function searchWorkspace(root, { directory, query, caseSensitive, limit }) {
+  const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'u' : 'iu');
+  const matches = [];
+  let scannedFiles = 0, bytes = 0, skipped = 0;
+  const walked = await walkWorkspaceFiles(root, directory, async (resolved, next) => {
+    const { size } = resolved.info;
+    if (size > maxBytes) { skipped++; return false; }
+    if (scannedFiles >= searchBudget.files || bytes + size > searchBudget.bytes) return true;
+    scannedFiles++;
+    bytes += size;
+    let content;
+    try { ({ content } = await readText(resolved.target, resolved.info)); }
+    catch { skipped++; return false; }
+    const { lines } = splitText(content);
+    for (let index = 0; index < lines.length; index++) {
+      const text = lines[index].text;
+      const hit = literal.exec(text);
+      if (!hit) continue;
+      if (matches.length === limit) return true;
+      const from = Math.max(0, hit.index - 70);
+      matches.push({ path: next.join('/'), line: index + 1, column: hit.index + 1,
+        snippet: (from ? '…' : '') + text.slice(from, from + 240) + (text.length > from + 240 ? '…' : '') });
+    }
+    return false;
+  });
+  return { directory, matches, scannedFiles, skipped: walked.skipped + skipped, truncated: walked.truncated };
+}
+
+async function listWorkspaceFiles(root, directory, pattern, limit) {
+  const parts = pattern.split('/');
+  if (parts.length > 20 || parts.some(part => !part || part === '.' || part === '..' ||
+      /[\x00-\x1f\x7f\\:<>"|{}!+@()[\]]/.test(part) ||
+      (part.includes('**') && part !== '**'))) halt('Use a relative glob with only *, ? and ** wildcards.');
+  const files = [];
+  const { truncated } = await walkWorkspaceFiles(root, directory, async (_resolved, next, directoryDepth) => {
+    const candidate = parts.length === 1 ? next.at(-1) : next.slice(directoryDepth).join('/');
+    if (!path.posix.matchesGlob(candidate, pattern)) return false;
+    if (files.length === limit) return true;
+    files.push(next.join('/'));
+    return false;
+  });
+  return { directory, files: files.sort(), truncated };
+}
+
 export const workspaceToolNames = ['workspace_projects', 'workspace_list', 'workspace_read', 'workspace_write',
-  'workspace_patch',
+  'workspace_search', 'workspace_patch', 'workspace_files', 'workspace_git_status', 'workspace_git_diff',
   'workspace_preview_changes', 'workspace_apply_changes'];
 
 export async function authorizeWorkspaceFile(registryFile, projectId, relative, forWrite = false) {
@@ -233,6 +318,14 @@ export function workspaceWriteQueue() {
 
 export function workspaceTools(registryFile, onCall, backend, { recoveryDir = registryFile && path.join(path.dirname(registryFile), '.gemrelay-patch-recovery'),
   signal, verifyToken, now, beforeStep, writeQueue = workspaceWriteQueue() } = {}) {
+  let searching = false;
+  let inspectingGit = false;
+  async function gitInspection(operation) {
+    if (inspectingGit) halt('Another Git inspection is in progress. Retry shortly.');
+    inspectingGit = true;
+    try { return await operation(); }
+    finally { inspectingGit = false; }
+  }
   const serializeWrite = fn => writeQueue.run(() => {
     if (signal?.aborted) halt('The workspace connection has stopped.');
     return fn();
@@ -303,6 +396,52 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
         }
         return { projectId, directory, entries, nextOffset: offset + 100 < all.length ? offset + 100 : null };
       }));
+      register('workspace_search', {
+        title: 'Search shared project text',
+        description: 'Locate literal text in allowed UTF-8 project files and return relative paths, line numbers and snippets. Narrow the relative directory if results are truncated. Regular expressions are not interpreted.',
+        inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
+          query: z.string().min(1).max(120).regex(/^[^\r\n\0]+$/), caseSensitive: z.boolean().default(false),
+          limit: z.number().int().min(1).max(100).default(25) }), annotations: readonly,
+      }, safe(async args => {
+        if (searching) halt('A project search is already running. Retry shortly.');
+        searching = true;
+        try {
+          const { root } = await get(args.projectId);
+          return { projectId: args.projectId, ...await searchWorkspace(root, args) };
+        } finally { searching = false; }
+      }));
+      register('workspace_files', {
+        title: 'Find project files by name',
+        description: 'List eligible text paths recursively by a relative glob with *, ? or **. Search in a narrower directory if truncated. Does not read file contents.',
+        inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
+          pattern: z.string().min(1).max(120).default('**/*'), limit: z.number().int().min(1).max(200).default(75) }),
+        annotations: readonly,
+      }, safe(async ({ projectId, directory, pattern, limit }) => {
+        const { root } = await get(projectId);
+        return { projectId, ...await listWorkspaceFiles(root, directory, pattern, limit) };
+      }));
+      register('workspace_git_status', {
+        title: 'Inspect project Git status',
+        description: 'List staged and working-tree changes, including untracked text files, in a shared project with its own local .git directory. Does not modify Git, start commands or contact remotes.',
+        inputSchema: z.strictObject({ projectId: idSchema, limit: z.number().int().min(1).max(200).default(75) }),
+        annotations: readonly,
+      }, safe(({ projectId, limit }) => gitInspection(async () => {
+        const { root } = await get(projectId);
+        return { projectId, ...await inspectGitStatus(root, allowedPath, visibleFile, limit) };
+      })));
+      register('workspace_git_diff', {
+        title: 'Inspect saved file changes against Git HEAD',
+        description: 'Show a bounded read-only diff for one project-relative text file against the last checked-out commit, including staged and unstaged edits together. Does not modify Git or the file.',
+        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema,
+          context: z.number().int().min(0).max(10).default(3) }), annotations: readonly,
+      }, safe(({ projectId, path: name, context }) => gitInspection(async () => {
+        const { root } = await get(projectId);
+        const parts = segments(name);
+        if (!visibleFile(name)) halt('Use a project-relative path to a supported text file.');
+        const location = await resolveProjectPath(root, parts).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        const work = location ? (await readText(location.target, location.info)).content.replace(/^\uFEFF/, '') : null;
+        return { projectId, path: name, ...await inspectGitDiff(root, allowedPath, name, work, context) };
+      })));
       register('workspace_read', {
         description: 'Read a UTF-8 project file up to 128 KiB. Optionally supply startLine and lineCount to read part of the file. The revision always identifies the full file.',
         inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, startLine: lineNumber.optional(),

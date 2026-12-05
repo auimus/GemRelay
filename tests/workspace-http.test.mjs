@@ -122,7 +122,13 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.equal((await run('workspace_write', write)).isError, true);
   assert.ok((await run('workspace_write', { ...write, path: 'new.txt', revision: null })).structuredContent.reference);
   const workspaceCatalog = (await rpc('tools/list', {})).tools;
+  assert.equal(workspaceCatalog.find(tool => tool.name === 'workspace_search').annotations.readOnlyHint, true);
   assert.equal(workspaceCatalog.find(tool => tool.name === 'workspace_patch').annotations.destructiveHint, true);
+  for (const name of ['workspace_files', 'workspace_git_status', 'workspace_git_diff'])
+    assert.equal(workspaceCatalog.find(tool => tool.name === name).annotations.readOnlyHint, true);
+  assert.equal((await run('workspace_git_status', { projectId: p2.id })).structuredContent.available, false);
+  const search = (await run('workspace_search', { projectId: p2.id, query: 'beta edited' })).structuredContent;
+  assert.deepEqual(search.matches.map(hit => hit.path).sort(), ['README.md', 'new.txt']);
   const section = (await run('workspace_read', { projectId: p2.id, path: 'new.txt', startLine: 1, lineCount: 1 })).structuredContent;
   assert.equal(section.content, 'beta edited');
   const patch = { projectId: p2.id, path: 'new.txt', revision: section.revision,

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -30,6 +30,36 @@ async function fixture(t) {
   };
   return { root, project, save, setup };
 }
+
+test('search locates literal text in the selected project without following links or logging the query', async t => {
+  const { root, project, setup, save } = await fixture(t);
+  const { run, calls } = setup();
+  await mkdir(path.join(project, 'node_modules'));
+  await writeFile(path.join(root, 'outside.txt'), 'Needle[x]');
+  await writeFile(path.join(project, '.env'), 'Needle[x]');
+  await writeFile(path.join(project, 'src', 'private-notes.txt'), 'Needle[x]');
+  await writeFile(path.join(project, 'node_modules', 'dep.js'), 'Needle[x]');
+  await writeFile(path.join(project, 'src', 'a.js'), '\ufeffTitle\r\nNeedle[x]\r\nneedle[x]');
+  await writeFile(path.join(project, 'src', 'b.js'), Buffer.from([0xff, 0, 0x41]));
+  await symlink(root, path.join(project, 'junction'), process.platform === 'win32' ? 'junction' : 'dir');
+  await save('read');
+  const found = (await run('search', { query: 'needle[x]' })).structuredContent;
+  assert.deepEqual(found.matches.map(({ path, line, column }) => [path, line, column]),
+    [['src/a.js', 2, 1], ['src/a.js', 3, 1]]);
+  assert.equal(found.truncated, false);
+  assert.equal((await run('search', { query: 'needle[x]', caseSensitive: true })).structuredContent.matches.length, 1);
+  assert.equal((await run('search', { query: 'needle[x]', limit: 1 })).structuredContent.truncated, true);
+  const files = (await run('files', { pattern: '**/*.js', limit: 1 })).structuredContent;
+  assert.match(files.files[0], /^src\/[ab]\.js$/);
+  assert.equal(files.truncated, true);
+  assert.deepEqual((await run('files', { directory: 'src', pattern: 'a.*' })).structuredContent.files, ['src/a.js']);
+  assert.equal((await run('files', { pattern: '../*' })).isError, true);
+  for (const directory of ['junction', '..', '.git', 'node_modules'])
+    assert.equal((await run('search', { directory, query: 'needle[x]' })).isError, true);
+  assert.ok(!JSON.stringify(calls).includes('needle[x]'));
+  await save(null);
+  assert.equal((await run('search', { query: 'needle[x]' })).isError, true);
+});
 
 test('range read and line patch share one exact revision and preserve UTF-8, BOM and line endings', async t => {
   const { project, setup, save } = await fixture(t);
@@ -78,6 +108,8 @@ test('standalone workspace edits work without FastCtx, including dry runs and un
   await writeFile(file, original);
   const { run } = setup();
   assert.ok((await run('read', { path: 'sample.txt', startLine: 4 })).isError);
+  assert.deepEqual((await run('search', { query: 'THIRD' })).structuredContent.matches[0],
+    { path: 'sample.txt', line: 3, column: 1, snippet: 'third' });
   const request = { path: 'sample.txt', revision: revisionOf(original), edits: [
     { startLine: 3, endLine: 3, lines: ['tail'] }, { startLine: 1, endLine: 1, lines: [] },
   ] };

@@ -24,10 +24,74 @@
 | `workspace_projects` | 列出已共享项目、ID 和权限，不带参数。例：「列出我共享的项目和它们的读写权限。」 |
 | `workspace_list` | 用 `projectId` 和 `directory` 列出一层目录，`.` 表示根目录；有 `nextOffset` 时可继续分页。例：「列出 Demo 项目的 `docs` 目录。」 |
 | `workspace_read` | 用 `projectId` 和相对 `path` 读取 UTF-8 文件；用 `startLine` 和 `lineCount` 只读一段。即使只读几行，返回的 `revision` 也是完整文件版本。 |
-| `workspace_write` | 新建或整份替换单个文件。传 `projectId`、`path`、`content` 和 `revision`；新建用 `revision: null`，覆盖时使用刚读出的版本。该工具会直接写入；要先审核，用下节的批量预览，即使只有一项。 |
+| `workspace_write` | 新建或整份替换单个文件。传 `projectId`、`path`、`content` 和 `revision`；新建用 `revision: null`，覆盖时使用刚读出的版本。该工具会直接写入；要先审核，可用[批量预览](#多文件补丁先预览再应用)，即使只有一项。 |
 | `workspace_patch` | 修改一个现有文件的指定行。传 `projectId`、`path`、`revision` 和 `edits`。行号从 1 开始，起止行都包含在内，范围须互不重叠；`lines: []` 是删除选中的行。默认仅预览，`dryRun: false` 才写入。 |
 
 例如：「在 Demo 项目读取 `README.md` 的前 20 行，先给出替换第 3 行的预览，别写入。」
+
+## 文件搜索
+
+只知道文件名时，使用 `workspace_files`；只知道代码或文档里的一段文字时，使用 `workspace_search`。两者都递归扫描已共享项目，可通过 `directory` 缩小范围，默认从根目录 `.` 开始，不需要读写权限或 FastCtx。
+
+| 工具 | 用途和用法 |
+| --- | --- |
+| `workspace_files` | 按文件名查找，返回相对路径，不读取内容。`pattern` 支持 `*`、`?` 和 `**`，例如 `**/*.ts`；可用 `limit` 控制返回条数。 |
+| `workspace_search` | 在受支持的 UTF-8 文本中搜索 `query`，返回相对路径、行号、列号和片段。按字面文本匹配，不解释正则；默认不区分大小写，传 `caseSensitive: true` 可精确区分。需要完整上下文时，再用 `workspace_read` 读取相关行。 |
+
+如果返回 `truncated: true`，缩小 `directory` 或收紧匹配条件再搜，不要把当前列表当成全部结果。隐藏目录、链接和不符合项目读取规则的文件会被跳过。
+
+**Gemini 提示词示例：**
+
+> 在 Demo 项目的 `src` 里找所有 TypeScript 文件，只列相对路径。然后在 `src` 搜索 `createWorkspaceApp`，列出匹配的文件、行号和片段，不修改文件。
+
+<details>
+<summary>查看 MCP 请求示例</summary>
+
+`workspace_files`：
+
+```json
+{"projectId":"p-123456789abc","directory":"src","pattern":"**/*.ts","limit":30}
+```
+
+`workspace_search`：
+
+```json
+{"projectId":"p-123456789abc","directory":"src","query":"createWorkspaceApp","caseSensitive":true,"limit":20}
+```
+
+</details>
+
+## Git 审阅
+
+在 **项目管理** 里共享含实际 `.git` 目录的仓库根目录，只读权限就够。GemRelay 不调用 Git 命令、不访问远端，也不修改暂存区或工作文件。普通目录、子目录、使用 `.git` 文件指向其他位置的 worktree 和子模块仍可使用文件工具；Git 审阅需要仓库自带的本地 `.git` 目录。
+
+| 工具 | 用途和用法 |
+| --- | --- |
+| `workspace_git_status` | 用 `projectId` 查看有改动的文本文件，包括未跟踪文件。每个文件分开返回 `staged`（暂存区相对 `HEAD`）和 `workingTree`（工作区相对暂存区）；可用 `limit` 限制文件数。 |
+| `workspace_git_diff` | 用 `projectId` 和相对 `path` 查看单文件差异。比较的是本机 `HEAD` 与磁盘上最后保存的内容，合并了暂存和未暂存修改，不包含编辑器里还没保存的内容。`context` 控制差异周围的行数，默认 3。 |
+
+如果返回 `available: false`，先检查是否共享了正确的仓库根目录。若 `truncated: true`，结果受扫描或差异大小限制；可指定一个文件查看，或缩小 `context`，再用文件读取补充上下文。不要把截断结果当成「没有改动」。
+
+**Gemini 提示词示例：**
+
+> 审阅 Demo 项目当前的 Git 改动，分别列出已暂存、未暂存和未跟踪的文件。再查看 `src/server.ts` 的已保存内容与 `HEAD` 有什么差异，归纳潜在问题。只审阅，不改文件、不暂存、不提交。
+
+<details>
+<summary>查看 MCP 请求示例</summary>
+
+`workspace_git_status`：
+
+```json
+{"projectId":"p-123456789abc","limit":30}
+```
+
+`workspace_git_diff`：
+
+```json
+{"projectId":"p-123456789abc","path":"src/server.ts","context":3}
+```
+
+</details>
 
 ## 多文件补丁：先预览再应用
 
