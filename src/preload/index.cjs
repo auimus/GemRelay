@@ -7,6 +7,9 @@ const invoke = name => async (...args) => {
 contextBridge.exposeInMainWorld('studio', Object.freeze({
   snapshot: invoke('snapshot'), add: invoke('add'), import: invoke('import'), permission: invoke('permission'),
   activity: invoke('activity'),
+  taskSnapshot: invoke('taskSnapshot'), taskEnable: invoke('taskEnable'), taskAdd: invoke('taskAdd'),
+  taskRemove: invoke('taskRemove'), taskDecision: invoke('taskDecision'), taskCancel: invoke('taskCancel'), taskPick: invoke('taskPick'),
+  onTaskPending: callback => { ipcRenderer.on('studio:task-pending', () => callback()); },
   checkForUpdate: invoke('checkForUpdate'),
   remove: invoke('remove'), copyId: invoke('copyId'), saveSettings: invoke('saveSettings'), clearToken: invoke('clearToken'),
   setupManualClient: invoke('setupManualClient'), copyManualCredential: invoke('copyManualCredential'),

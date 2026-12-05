@@ -27,12 +27,14 @@ const paths = {
 const icon = (name, size = 18) => '<svg aria-hidden="true" width="' + size + '" height="' + size +
   '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' + paths[name] + '</svg>';
 const navs = [['overview', '连接概览', 'layout'], ['projects', '项目管理', 'folder'],
+  ['tasks', '任务与终端', 'window'],
   ['stats', '调用统计', 'chart'], ['logs', '调用日志', 'log'], ['resources', '本机资源', 'layers'],
   ['settings', '连接设置', 'gear'], ['updates', '软件更新', 'download']];
 const phases = { online: '已连接', offline: '未连接', starting: '连接中', error: '连接失败' };
 const state = { page: 'overview', projects: [], settings: {}, status: { phase: 'offline' }, resourceFilter: '', resourceTab: 'servers',
   setupOpen: null, activity: null, logFilters: { query: '', outcome: 'all' }, checkingUpdates: false, updateResult: null };
 let catalog, selected = '', timer;
+let taskProject = '', taskData = { config: { enabled: false, profiles: [] }, jobs: [] };
 
 function toast(text, bad = false) {
   const node = $('#toast');
@@ -53,6 +55,7 @@ function setPage(page) {
   $('#main').focus({ preventScroll: true });
   if (page === 'resources' && !catalog) void act(async () => { catalog = await api.resources(); if (state.page === 'resources') render(); });
   if (page === 'stats' || page === 'logs') void act(refreshActivity);
+  if (page === 'tasks') void act(refreshTasks);
 }
 function button(label, action, ico, cls = '', disabled = false) {
   return '<button type="button" class="button ' + cls + '" data-action="' + action + '"' +
@@ -244,6 +247,65 @@ function renderBridgeStatus() {
   $('#side-state').innerHTML = '<span class="status-dot ' + state.status.phase + '"></span><span>桥接状态</span><strong>' +
     esc(phases[state.status.phase]) + '</strong>';
 }
+const jobLabels = { awaiting_approval: '待确认', starting: '启动中', running: '运行中', stopping: '停止中', exited: '已退出',
+  denied: '已拒绝', cancelled: '已取消', timeout: '超时', failed: '启动或执行失败', revoked: '授权已撤销', expired: '已过期',
+  configuration_changed: '配置已变更，请重新登记' };
+const taskButtons = (text, action, id, cls = 'secondary') => '<button class="button ' + cls + '" type="button" data-task-action="' +
+  action + '" data-task-id="' + esc(id) + '">' + esc(text) + '</button>';
+function taskRows(open = new Set()) {
+  const rows = taskData.jobs.filter(job => job.status === 'awaiting_approval' || job.projectId === taskProject).slice().reverse();
+  return rows.length ? rows.map(job => '<details class="surface task-item" data-job="' + esc(job.jobId) + '"' +
+    (job.status === 'awaiting_approval' || open.has(job.jobId) ? ' open' : '') +
+    '><summary>' + esc(job.name) + ' · ' + esc(jobLabels[job.status] ?? job.status) +
+    (job.exitCode === null ? '' : ' · 退出码 ' + esc(job.exitCode)) + '</summary><p class="break"><code>' + esc(job.profile.exe) + '</code></p>' +
+    '<p class="break">工作目录：' + esc(state.projects.find(p => p.id === job.projectId)?.path ?? '') + ' / ' + esc(job.profile.cwd) +
+    ' · 参数：<code>' + esc(JSON.stringify(job.profile.kind === 'program' ? job.profile.args : [job.profile.npm, 'run', job.profile.kind])) + '</code></p>' +
+    (job.status === 'awaiting_approval' ? '<div class="row-actions">' + taskButtons('允许启动', 'approve', job.jobId, 'primary') +
+      taskButtons('拒绝', 'deny', job.jobId) + '</div>' : job.status === 'running' || job.status === 'starting' ?
+      taskButtons('取消任务', 'cancel', job.jobId) : '') +
+    ((job.stdout.text || job.stderr.text) ? '<pre class="task-output">' + esc(job.stdout.text + (job.stderr.text ? '\n[stderr]\n' + job.stderr.text : '')) + '</pre>' : '') + '</details>').join('') :
+    '<p class="thin">暂无任务。发起后可在此确认或查看输出。</p>';
+}
+async function refreshTasks(whole = true) {
+  if (!state.projects.some(project => project.id === taskProject)) taskProject = selected || state.projects[0]?.id || '';
+  const projectId = taskProject;
+  const snapshot = await api.taskSnapshot(projectId);
+  if (projectId !== taskProject) return;
+  taskData = snapshot;
+  if (state.page !== 'tasks') return;
+  if (whole) render();
+  else if ($('#task-jobs')) {
+    const open = new Set([...document.querySelectorAll('#task-jobs details[open]')].map(item => item.dataset.job));
+    $('#task-jobs').innerHTML = taskRows(open);
+  }
+}
+function taskPanel() {
+  const config = taskData.config;
+  const project = state.projects.find(p => p.id === taskProject);
+  const options = state.projects.map(p => '<option value="' + esc(p.id) + '"' + (p.id === taskProject ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
+  return head('任务与终端', '按项目登记构建、测试和交互程序，由 Gemini 按任务 ID 调用。') +
+    '<section class="surface settings task-panel"><label>共享项目<select id="task-project"><option value="">请选择</option>' + options + '</select></label>' +
+    (project ? '<div class="row-actions">' + pill(config.enabled && project.access === 'write' ? 'green' : 'neutral',
+      config.enabled && project.access === 'write' ? '允许发起任务' : '任务执行已关闭') +
+      taskButtons(config.enabled ? '关闭任务执行' : '启用任务执行', config.enabled ? 'disable' : 'enable', project.id) + '</div>' : '') +
+    '<p class="thin">仅为你信任的读写项目开启。工作目录不是操作系统沙盒，任务可能修改磁盘或联网。</p>' +
+    (project?.access === 'write' ? '<form id="task-form"><div class="task-fields">' +
+    '<label>任务名称<input name="name" required maxlength="80" placeholder="例如：前端构建"></label>' +
+    '<label>类型<select name="kind"><option value="build">npm run build</option><option value="test">npm run test</option><option value="program">登记开发程序</option></select></label>' +
+    '<label>程序路径<input name="exe" required placeholder="Node 或开发程序的本机路径">' + taskButtons('浏览', 'pick', 'exe') + '</label>' +
+    '<label>npm-cli.js<input name="npm" placeholder="npm 预设需要；开发程序留空">' + taskButtons('浏览', 'pick', 'npm') + '</label>' +
+    '<label>工作目录<input name="cwd" value="." required></label><label>超时（秒）<input name="timeout" type="number" min="5" max="600" value="300" required></label>' +
+    '<label>开发程序参数（JSON 数组）<input name="args" value="[]" required></label>' +
+    '<label>交互方式<select name="io"><option value="none">非交互</option><option value="pipe">管道输入输出</option>' +
+    (state.platform === 'win32' ? '' : '<option value="pty">PTY</option>') + '</select></label></div>' +
+    '<div class="row-actions"><label><input type="checkbox" name="recurring" checked> 保存为长期任务</label>' +
+    '<label><input type="checkbox" name="autoApprove"> 固定非交互预设免重复确认</label>' +
+    '<button class="button primary" type="submit">登记任务</button></div></form>' : '') +
+    '<div class="task-profiles">' + config.profiles.map(p => '<div class="row-actions"><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) +
+    '</code><span>' + (p.recurring ? '长期' : '一次性') + (p.autoApprove ? ' · 免重复确认' : ' · 需确认') + '</span>' +
+    taskButtons('移除', 'remove', p.id) + '</div>').join('') + '</div></section>' +
+    '<section class="surface settings task-panel"><div class="row-actions"><h2>任务记录与审批</h2>' + taskButtons('刷新', 'refresh', '') + '</div><div id="task-jobs">' + taskRows() + '</div></section>';
+}
 function render() {
   $('#navigation').innerHTML = navs.map(([id, label, img]) => '<button class="nav-button' + (id === state.page ? ' active' : '') +
     '" data-page="' + id + '"' + (id === state.page ? ' aria-current="page"' : '') + '>' + icon(img) + esc(label) + '</button>').join('');
@@ -251,7 +313,7 @@ function render() {
   $('#platform').textContent = ({ win32: 'WINDOWS', darwin: 'MACOS', linux: 'LINUX' })[state.platform] ?? 'DESKTOP';
   $('#version').textContent = state.version ? 'v' + state.version : '';
   $('#main').innerHTML = state.page === 'stats' || state.page === 'logs' ? activityPage() :
-    state.page === 'settings' ? settings() : state.page === 'updates' ? updatesPage() : state.page === 'resources' ? resources() :
+    state.page === 'settings' ? settings() : state.page === 'updates' ? updatesPage() : state.page === 'resources' ? resources() : state.page === 'tasks' ? taskPanel() :
     state.page === 'projects' ? head('项目管理', '按项目 ID 分配读写权限，切换项目不需要更换连接地址。',
       button('导入旧清单', 'import', null, 'secondary')) + projectList() : overview();
 }
@@ -269,9 +331,10 @@ function editProject(project) {
   dialog.innerHTML = '<div class="dialog-content"><div class="kicker">WORKSPACE PERMISSIONS</div><h2 id="modal-title">' +
     esc(project.name) + '</h2><p class="break">' + esc(project.path) + '</p><div class="inline-meta">' + pill(project.access === 'write' ? 'violet' : 'neutral',
     project.access === 'write' ? '读写' : '只读') + '<code>' + esc(project.id) + '</code></div><form method="dialog" class="dialog-actions">' +
-    '<button class="button secondary" value="cancel" autofocus>关闭</button><button class="button quiet" value="remove">移除</button><button class="button primary" value="permission">' +
+    '<button class="button secondary" value="cancel" autofocus>关闭</button><button class="button quiet" value="tasks">任务与终端</button><button class="button quiet" value="remove">移除</button><button class="button primary" value="permission">' +
     (project.access === 'write' ? '设为只读' : '设为读写') + '</button></form></div>';
   dialog.addEventListener('close', () => {
+    if (dialog.returnValue === 'tasks') { taskProject = project.id; setPage('tasks'); }
     if (dialog.returnValue === 'permission') {
       const next = project.access === 'read' ? 'write' : 'read';
       if (next === 'write') modal('允许修改项目？', 'Gemini 通过 OAuth 授权后，可写入此项目中的受支持文本文件。', '允许读写', async () => {
@@ -291,6 +354,23 @@ document.addEventListener('click', event => {
   if (setupSummary) { state.setupOpen = !setupSummary.parentElement.open; return; }
   const target = event.target.closest('button');
   if (!target || target.disabled) return;
+  if (target.dataset.taskAction) {
+    const { taskAction, taskId } = target.dataset;
+    if (taskAction === 'enable') {
+      modal('为此项目启用任务？', '构建脚本以当前系统用户运行，目录不是沙盒。请仅为你信任的项目和程序开启。', '启用任务', async () => {
+        await api.taskEnable(taskId, true); await refreshTasks();
+      });
+    } else void act(async () => {
+      if (taskAction === 'pick') { const value = await api.taskPick(taskId); if (value && $('#task-form')) $('#task-form').elements.namedItem(taskId).value = value; return; }
+      if (taskAction === 'disable') await api.taskEnable(taskId, false);
+      if (taskAction === 'remove') await api.taskRemove(taskProject, taskId);
+      if (taskAction === 'approve' || taskAction === 'deny') await api.taskDecision(taskId, taskAction === 'approve');
+      if (taskAction === 'cancel') await api.taskCancel(taskId);
+      await refreshTasks(taskAction === 'disable' || taskAction === 'remove');
+      if ($('#task-jobs') && !['disable', 'remove'].includes(taskAction)) $('#task-jobs').innerHTML = taskRows();
+    });
+    return;
+  }
   const { action, page, copyId, select, edit, resource } = target.dataset;
   if (page) setPage(page);
   if (resource) { state.resourceTab = resource; render(); }
@@ -347,6 +427,19 @@ document.addEventListener('click', event => {
   });
 });
 document.addEventListener('submit', event => {
+  if (event.target.id === 'task-form') {
+    event.preventDefault();
+    const form = new FormData(event.target);
+    const id = taskProject;
+    const input = { projectId: id, name: form.get('name'), kind: form.get('kind'), exe: form.get('exe'),
+      ...(form.get('npm') && { npm: form.get('npm') }), cwd: form.get('cwd'), io: form.get('io'),
+      recurring: form.has('recurring'), autoApprove: form.has('autoApprove'), timeout: Number(form.get('timeout')) };
+    try { input.args = JSON.parse(form.get('args')); } catch { toast('参数必须为 JSON 数组。', true); return; }
+    const save = async () => { await api.taskAdd(input); await refreshTasks(); toast('任务已登记。'); };
+    if (input.autoApprove) modal('允许预设免重复确认？', 'Gemini 可在此项目直接触发固定构建或测试。项目源码仍可能改变实际执行行为。', '确认登记', save);
+    else void act(save);
+    return;
+  }
   if (event.target.id === 'manual-oauth-form') {
     event.preventDefault();
     const form = event.target;
@@ -381,6 +474,7 @@ document.addEventListener('input', event => {
   $('#resource-results').innerHTML = resourceRows();
 });
 document.addEventListener('change', event => {
+  if (event.target.id === 'task-project') { taskProject = event.target.value; void act(refreshTasks); return; }
   if (event.target.id === 'activity-outcome') {
     state.logFilters.outcome = event.target.value;
     renderActivityContent();
@@ -388,7 +482,12 @@ document.addEventListener('change', event => {
 });
 setInterval(() => {
   if ((state.page === 'stats' || state.page === 'logs') && !document.hidden) void act(refreshActivity);
+  if (state.page === 'tasks' && !document.hidden) void act(() => refreshTasks(false));
 }, 4000);
+api.onTaskPending(() => {
+  if (state.page === 'tasks') void act(() => refreshTasks(false));
+  else toast('Gemini 发起了任务，请到「任务与终端」确认。');
+});
 api.onStatus(status => {
   state.status = status;
   if (state.page === 'updates') renderBridgeStatus();

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { discover } from './bridge/discovery.mjs';
 import { localStore, store } from './storage.mjs';
+import { workspaceTaskStore } from './bridge/workspace-tasks.mjs';
 import { tunnelController } from './ngrok.mjs';
 import { createStudioTray } from './tray.mjs';
 import { iconPath } from './icons.mjs';
@@ -58,6 +59,7 @@ async function boot() {
   const folder = app.getPath('userData');
   const data = await localStore(folder);
   const activity = await localActivity(folder);
+  const tasks = workspaceTaskStore({ file: path.join(folder, '.gemrelay-task-profiles.json'), registry: data.registry, save: store });
   persistent = (await safeStorage.isAsyncEncryptionAvailable().catch(() => false)) && (process.platform !== 'linux' ||
     ![undefined, 'basic_text', 'unknown'].includes(safeStorage.getSelectedStorageBackend?.()));
   const ownToken = persistent && vaultFile(path.join(folder, 'ngrok-token.vault'));
@@ -78,7 +80,21 @@ async function boot() {
     if (review) throw Error('隔离走查不连接公网。');
     return net.fetch(url, { ...options, cache: 'no-store' });
   }) });
-  tunnel = tunnelController({ folder, registry: data.registry, change, onToolCall: activity.record,
+  tunnel = tunnelController({ folder, registry: data.registry, change, onToolCall: activity.record, tasks,
+    onTaskPending: () => { reopen(); if (win && !win.isDestroyed()) win.webContents.send('studio:task-pending'); },
+    encodeImage(bytes, maxSize) {
+      let img = nativeImage.createFromBuffer(bytes);
+      if (img.isEmpty()) throw Error('Invalid image.');
+      const initial = img.getSize();
+      const factor = maxSize / Math.max(initial.width, initial.height);
+      if (factor < 1) img = img.resize({ width: Math.max(1, Math.floor(initial.width * factor)), quality: 'good' });
+      let output = img.toPNG();
+      while (output.length > 1024 * 1024 && img.getSize().width > 64 && img.getSize().height > 64) {
+        img = img.resize({ width: Math.max(1, Math.floor(img.getSize().width * 0.7)) });
+        output = img.toPNG();
+      }
+      return { bytes: output, ...img.getSize(), mimeType: 'image/png' };
+    },
     createExtensions: !qa && !review ? () => upstreamHub({ registry: data.registry }) : undefined,
     ...qaTransport?.options, vault: oauth ? async origin => {
     const generation = oauthGeneration;
@@ -117,8 +133,30 @@ async function boot() {
         filters: [{ name: '项目清单', extensions: ['json'] }] });
       if (!result.canceled && result.filePaths[0]) return data.import(result.filePaths[0]);
     },
-    permission: (id, access) => data.permission(id, access),
-    remove: id => data.remove(id),
+    async permission(id, access) {
+      await data.permission(id, access);
+      if (access === 'read') { tunnel.revokeProjectTasks(id); await tasks.enable(id, false); }
+    },
+    async remove(id) { await data.remove(id); tunnel.revokeProjectTasks(id); await tasks.remove(id); },
+    async taskSnapshot(id) {
+      const project = (await data.projects()).find(item => item.id === id);
+      return { config: project ? await tasks.list(id) : { enabled: false, profiles: [] }, jobs: tunnel.localJobs() };
+    },
+    async taskEnable(id, enabled) {
+      await tasks.enable(id, enabled);
+      if (!enabled) tunnel.revokeProjectTasks(id);
+    },
+    taskAdd: profile => tasks.add(profile),
+    taskRemove: (id, taskId) => tasks.remove(id, taskId),
+    taskDecision: (jobId, approve) => tunnel.taskDecision(jobId, approve),
+    taskCancel: jobId => tunnel.cancelTask(jobId),
+    async taskPick(kind) {
+      if (kind !== 'exe' && kind !== 'npm') throw Error('未知的文件类型。');
+      const selected = await dialog.showOpenDialog(win, { title: kind === 'npm' ? '选择 npm-cli.js' : '选择本机开发程序',
+        properties: ['openFile'], ...(kind === 'npm' || process.platform === 'win32' ?
+          { filters: [{ name: kind === 'npm' ? 'npm CLI' : '程序', extensions: [kind === 'npm' ? 'js' : 'exe'] }] } : {}) });
+      return selected.filePaths[0] ?? '';
+    },
     copyId: async id => {
       if (!(await data.projects()).some(x => x.id === id)) throw Error('项目已被移除。');
       clipboard.writeText(id);

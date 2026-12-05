@@ -102,14 +102,21 @@ const errorText = code => code === 'ERR_NGROK_105' || code === 'ERR_NGROK_4018'
   : code ? 'ngrok 返回 ' + code + '，请检查免费域名、账户和是否已有同名隧道。'
   : '隧道未连通，请核对 Authtoken、域名和网络后重试。';
 
-export function tunnelController({ folder, registry, change, vault, onToolCall, createExtensions, getBinary = getAgent, spawnAgent = spawn, probe = fetch }) {
+export function tunnelController({ folder, registry, change, vault, onToolCall, createExtensions, encodeImage, tasks, onTaskPending,
+  launchTask, getBinary = getAgent, spawnAgent = spawn, probe = fetch }) {
   const writeQueue = workspaceWriteQueue();
   let active, state = { phase: 'offline', message: '桥接已停止' };
+  const drainingTasks = new Set();
   const update = next => { state = next; change(next); };
   function close(run) {
     if (!run || active !== run) return;
     active = undefined;
     run.abort.abort();
+    if (run.taskSession) {
+      const draining = run.taskSession.close();
+      drainingTasks.add(draining);
+      void draining.finally(() => drainingTasks.delete(draining));
+    }
     run.child?.kill();
     run.server?.close();
     run.server?.closeAllConnections();
@@ -124,8 +131,15 @@ export function tunnelController({ folder, registry, change, vault, onToolCall, 
     return active;
   }
   return {
-    get hasPendingWrites() { return writeQueue.pending; },
-    drainWrites: writeQueue.drain,
+    get hasPendingWrites() { return writeQueue.pending || drainingTasks.size > 0; },
+    drainWrites: () => Promise.all([writeQueue.drain(), ...drainingTasks]),
+    localJobs: () => active?.taskSession?.localJobs() ?? [],
+    taskDecision(id, approve) {
+      if (!active?.taskSession) throw Error('桥接已停止。');
+      return active.taskSession.decision(id, approve);
+    },
+    cancelTask: id => active?.taskSession?.cancel(id),
+    revokeProjectTasks: projectId => active?.taskSession?.revokeProject(projectId),
     snapshot: () => state,
     manualClientStatus: () => state.phase === 'online' ? active?.manualClient?.status() : undefined,
     setupManualClient: redirect => getManualClient().setup(redirect),
@@ -155,7 +169,8 @@ export function tunnelController({ folder, registry, change, vault, onToolCall, 
         if (run.abort.signal.aborted) await run.extensions?.close();
         run.abort.signal.throwIfAborted();
         const app = createWorkspaceApp({ origin: endpoint, registry, health: marker, storage, onToolCall, extensions: run.extensions,
-          recoveryDir: path.join(folder, '.gemrelay-patch-recovery'), signal: run.abort.signal, writeQueue,
+          recoveryDir: path.join(folder, '.gemrelay-patch-recovery'), signal: run.abort.signal, writeQueue, encodeImage, tasks,
+          launchTask, onTaskPending, onTaskSession: session => { run.taskSession = session; },
           onManualClient: controls => { run.manualClient = controls; },
           traceOAuth: event => {
             if (!run.diagnostics) return;

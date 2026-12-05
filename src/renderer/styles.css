@@ -196,4 +196,17 @@ dialog::backdrop { background:#070914a8 }
 .log-table td:first-child { color:var(--muted) }
 .activity-kind { display:inline-block; border-radius:4px; color:#d6d2ff; background:#323254; margin-right:6px; padding:1px 4px; font-size:10px }
 .activity-warning { color:#f3d59e; padding:8px 3px 12px; font-size:12px }
+.task-panel { margin-bottom:16px }
+.task-panel h2 { margin:0; font-size:17px }
+.task-panel select { color:var(--text); background:#101525; border:1px solid #36415c; border-radius:8px; padding:9px; font:inherit }
+.task-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin:16px 0 }
+.task-fields label { display:grid; gap:6px; align-content:start; min-width:0 }
+.task-fields input { width:100%; min-width:0 }
+.task-fields button { justify-self:start }
+.task-panel input[type="checkbox"] { width:auto; accent-color:#9f95fa }
+.task-profiles,.task-item { margin-top:12px }
+.task-profiles .row-actions { flex-wrap:wrap; padding:8px 0 }
+.task-item { padding:12px }
+.task-item summary { cursor:pointer; color:var(--text) }
+.task-output { overflow:auto; max-height:240px; padding:10px; white-space:pre-wrap; overflow-wrap:anywhere; background:#101525; border-radius:8px }
 @media(prefers-reduced-motion: reduce) { *, *::before, *::after { transition:none!important; animation:none!important } }

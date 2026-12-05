@@ -78,7 +78,7 @@ export function workspaceBatch({ get, inspect, prepare, recoveryDir, signal, now
     if (!owner) throw new Conflict('An active OAuth authorization is required.');
     if (previews.size >= maxPreviews) throw new Conflict('Too many pending previews. Apply an existing preview or wait for it to expire.');
     const project = await context(projectId, authorize);
-    const names = changes.flatMap(change => change.op === 'move' ? [change.path, change.to] : [change.path]);
+    const names = changes.flatMap(change => change.to !== undefined ? [change.path, change.to] : [change.path]);
     if (new Set(names.map(pathKey)).size !== names.length) throw new Conflict('Each source and destination path may appear only once per batch.');
     const planned = [];
     for (const change of changes) planned.push(await prepare(project.root, change));
@@ -207,6 +207,7 @@ export function workspaceBatch({ get, inspect, prepare, recoveryDir, signal, now
         await beforeStep?.({ phase: 'apply', index, path: step.path });
         await check();
         await verify(step);
+        if (step.guard) await verify(step.guard);
         if (!journal.length && now() >= expires) throw new Conflict('Preview expired before applying.');
         if (temp) {
           const info = await lstat(temp.target);

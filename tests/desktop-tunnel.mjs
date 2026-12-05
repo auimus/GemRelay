@@ -16,6 +16,10 @@ export function fixtureTransport() {
         return child;
       },
       probe: () => fetch(address + '/healthz'),
+      launchTask: async ({ onData }) => {
+        onData('stdout', Buffer.from('desktop task fixture output\n'));
+        return { done: Promise.resolve({ exitCode: 0 }), stop() {} };
+      },
       createExtensions: async () => ({
         hasFastCtx: false,
         servers: () => [{ id: 'dbx', name: 'dbx', available: true }],

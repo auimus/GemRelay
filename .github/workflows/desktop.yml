@@ -28,6 +28,13 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run pack -- ${{ matrix.platform }} ${{ matrix.arch }}
+      - name: Verify native PTY in Electron
+        if: matrix.platform != 'win32'
+        shell: bash
+        env:
+          GEMRELAY_TEST_PTY: '1'
+          ELECTRON_RUN_AS_NODE: '1'
+        run: ./node_modules/.bin/electron --test --test-name-pattern='POSIX PTY' tests/workspace-tasks.test.mjs
       - name: Archive portable app
         shell: bash
         run: tar -czf "GemRelay-${{ matrix.platform }}-${{ matrix.arch }}.tar.gz" -C dist .

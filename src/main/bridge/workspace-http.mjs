@@ -6,6 +6,7 @@ import { getOAuthProtectedResourceMetadataUrl, mcpAuthRouter } from '@modelconte
 import { requireBearerAuth } from '@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js';
 import { workspaceTools } from './workspace-tools.mjs';
 import { workspaceOAuth } from './workspace-oauth.mjs';
+import { workspaceTaskSession } from './workspace-tasks.mjs';
 import { registerUpstream } from './upstream.mjs';
 import { fastctxWorkspace } from './fastctx-workspace.mjs';
 import { iconPath } from '../icons.mjs';
@@ -44,13 +45,13 @@ function authorizationFailure(res) {
 }
 
 export function createWorkspaceApp({ origin, registry, health, storage, onManualClient, traceOAuth, onToolCall, extensions,
-  recoveryDir, signal, writeQueue }) {
+  recoveryDir, signal, writeQueue, encodeImage, tasks, onTaskSession, onTaskPending, launchTask }) {
   const base = new URL(origin);
   if (base.protocol !== 'https:' ||
      base.pathname !== '/' || base.search || base.hash || base.username || base.password) throw Error('Invalid HTTPS origin');
   const app = express();
   app.disable('x-powered-by');
-  const { provider, resource, manualClient } = workspaceOAuth({ origin: base, storage });
+  const { provider, resource, manualClient, hasWorkspaceGrant } = workspaceOAuth({ origin: base, storage });
   onManualClient?.(manualClient);
   const metadata = new URL(getOAuthProtectedResourceMetadataUrl(resource));
   const opts = { rateLimit: { validate: { xForwardedForHeader: false, forwardedHeader: false } } };
@@ -77,7 +78,10 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
     resourceName: 'GemRelay', scopesSupported: ['mcp'], tokenOptions: opts,
     authorizationOptions: opts, revocationOptions: opts }));
   const tools = workspaceTools(registry, onToolCall, fastctxWorkspace(extensions),
-    { recoveryDir, signal, writeQueue, verifyToken: token => provider.verifyAccessToken(token) });
+    { recoveryDir, signal, writeQueue, encodeImage, verifyToken: token => provider.verifyAccessToken(token) });
+  const taskSession = tasks && workspaceTaskSession({ store: tasks, registry, isAuthorized: hasWorkspaceGrant, signal,
+    onPending: onTaskPending, onCall: onToolCall, launch: launchTask, schedule: tools.serializeWrite });
+  if (taskSession) onTaskSession?.(taskSession);
   const origins = new Set([base.origin, 'https://gemini.google.com', 'https://gemini.google']);
   const requireToken = requireBearerAuth({ verifier: provider, requiredScopes: ['mcp'], expectedResource: resource,
     resourceMetadataUrl: metadata.href });
@@ -101,11 +105,13 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
   }, express.json({ limit: '256kb', strict: true }), async (req, res) => {
     if (!req.body || Array.isArray(req.body)) return res.sendStatus(400);
     const mcp = new McpServer(serverInfo, {
-      instructions: workspaceInstructions + (extensions ? extensionInstructions : ''),
+      instructions: workspaceInstructions + (taskSession ? ' For builds and tests use workspace_task_list to discover locally registered tasks; execute by task ID and poll workspace_task_output using the job ID. A pending desktop approval is not execution.' : '') +
+        (extensions ? extensionInstructions : ''),
     });
     res.once('close', () => { void mcp.close().catch(() => {}); });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     tools.register(mcp);
+    taskSession?.register(mcp);
     if (extensions) registerUpstream(mcp, extensions, onToolCall, tools.serializeWrite);
     await mcp.connect(transport);
     await transport.handleRequest(req, res, req.body);

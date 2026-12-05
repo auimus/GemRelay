@@ -125,6 +125,36 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   assert.equal(applied.status, 'applied');
   assert.equal(await fs.readFile(path.join(projectPath, 'first.txt'), 'utf8'), 'first');
   assert.equal(await fs.readFile(path.join(projectPath, 'second.txt'), 'utf8'), 'second');
+  const png = await fs.readFile(new URL('../assets/icons/gemrelay.png', import.meta.url));
+  await fs.writeFile(path.join(projectPath, 'fixture.png'), png);
+  const image = await call('workspace_view_image', { projectId, path: 'fixture.png', maxSize: 64 });
+  assert.equal(image.content[0].type, 'image');
+  assert.equal(image.structuredContent.width, 64);
+  await click('[data-page="tasks"]');
+  await expect('!!document.querySelector("[data-task-action=enable]")', 'task settings loaded');
+  await click('[data-task-action="enable"]');
+  await expect('document.querySelector("#modal-title")?.textContent.includes("启用任务")', 'task enable is explicit');
+  await click('#modal button[value="confirm"]');
+  await expect('!!document.querySelector("[data-task-action=disable]")', 'enable task execution');
+  await evalPage(`(() => { const f = document.querySelector('#task-form');
+    f.elements.namedItem('name').value = 'Desktop fixture';
+    f.elements.namedItem('kind').value = 'program';
+    f.elements.namedItem('exe').value = ${JSON.stringify(app.getPath('exe'))};
+    f.requestSubmit(); })()`);
+  await expect('document.querySelector(".task-profiles")?.textContent.includes("Desktop fixture")', 'register desktop task');
+  const task = (await call('workspace_task_list', { projectId })).structuredContent.tasks[0];
+  const job = (await call('workspace_task_run', { projectId, taskId: task.taskId })).structuredContent;
+  assert.equal(job.status, 'awaiting_approval');
+  await expect('!!document.querySelector("[data-task-action=approve]")', 'MCP prompts for desktop approval');
+  await click('[data-task-action="approve"]');
+  let taskOutput;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    taskOutput = (await call('workspace_task_output', { projectId, jobId: job.jobId })).structuredContent;
+    if (taskOutput.status === 'exited') break;
+    await wait(60);
+  }
+  assert.equal(taskOutput?.status, 'exited');
+  assert.equal(taskOutput.text, 'desktop task fixture output\n');
   await click('[data-page="settings"]');
   await click('[data-action="startDiagnostics"]');
   await expect('!document.querySelector("[data-action=copyDiagnostics]").disabled', 'diagnostics activated');
@@ -178,6 +208,7 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
     'PASS OAuth diagnostics: opt-in, root discovery captured, query excluded from copied report.\n' +
     'PASS Overview setup, local analytics and log filter: authenticated real loopback tool calls render and can be filtered.\n' +
     'PASS Batch preview and apply: authenticated loopback requests use the desktop-selected project and only write after apply.\n' +
+    'PASS Desktop task approval and image: the authenticated loopback caller receives task output after approval and a resized native image.\n' +
     'PASS GitHub release check: starts only on request, distinguishes no release from an update, and opens a validated GitHub page without stopping the bridge.\n' +
     'PASS Windows desktop lifecycle: closing window hides UI without stopping the actual loopback MCP server, reopen preserves it, explicit stop shuts it down, explicit quit exits.\n');
   await click('#modal button[value="confirm"]');

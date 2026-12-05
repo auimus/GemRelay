@@ -24,6 +24,11 @@ export function workspaceOAuth({ origin, storage }) {
   const accessLifetime = 30 * 60;
   const now = () => Date.now();
   const prune = set => { for (const [key, value] of set) if (value.expires < now()) set.delete(key); };
+  const grantKey = id => createHash('sha256').update(id).digest('hex');
+  function hasWorkspaceGrant(grant) {
+    prune(sessions);
+    return [...sessions.keys()].some(id => grantKey(id) === grant);
+  }
   const issue = async session => {
     prune(tokens);
     if (tokens.size >= 256) throw new InvalidGrantError('Too many active tokens');
@@ -89,7 +94,7 @@ export function workspaceOAuth({ origin, storage }) {
       const grant = tokens.get(token), session = sessions.get(grant?.session);
       if (!session) throw new InvalidTokenError('Invalid or expired token');
       // Stable across access-token refresh, without passing the refresh credential to tool handlers.
-      const workspaceGrant = createHash('sha256').update(session.id).digest('hex');
+      const workspaceGrant = grantKey(session.id);
       return { token, clientId: session.client, scopes: ['mcp'], expiresAt: Math.floor(grant.expires / 1000),
         resource, extra: { workspaceGrant } };
     },
@@ -141,5 +146,5 @@ export function workspaceOAuth({ origin, storage }) {
       throw Error('未知的凭据类型。');
     },
   };
-  return { provider, resource, manualClient };
+  return { provider, resource, manualClient, hasWorkspaceGrant };
 }

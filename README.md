@@ -2,7 +2,7 @@
 
 把本机的项目交给 Gemini 继续编辑，同时在桌面端管理哪些项目可读、可写。内置的 ngrok 集成使用账户分配的免费 HTTPS 域名；切换项目、更改权限和重启隧道都不需要换地址。
 
-[首次连接](#第一次使用) · [功能与使用指南](./docs/usage.md) · [文件搜索](./docs/usage.md#文件搜索) · [Git 审阅](./docs/usage.md#git-审阅) · [多文件补丁示例](./docs/usage.md#多文件补丁先预览再应用) · [失败回滚与手动恢复](./docs/usage.md#失败回滚与手动恢复)
+[首次连接](#第一次使用) · [功能与使用指南](./docs/usage.md) · [任务与终端](./docs/usage.md#任务与终端) · [文件搜索](./docs/usage.md#文件搜索) · [Git 审阅](./docs/usage.md#git-审阅) · [多文件补丁示例](./docs/usage.md#多文件补丁先预览再应用)
 
 ## 工作原理
 
@@ -15,6 +15,7 @@
 - **读写共享项目**：用项目 ID 切换目录，不用换 MCP 地址。桌面面板可设置读写权限，默认只读；内置批量预览和回滚，FastCtx 仅作为可选的单文件后端。
 - **调用 Antigravity 工具**：例如 Gemini 要查看 DBX 提供哪些能力，GemRelay 会向本机 DBX 获取工具列表。调用时，DBX 仍按自己的连接与权限执行。
 - **读取 Skill 说明**：Gemini 可以参考 Skill 的 `SKILL.md`，GemRelay 不会运行其中的脚本。
+- **运行项目任务**：在桌面登记构建、测试或交互程序，Gemini 按任务 ID 发起、读取输出和取消。默认关闭；临时任务和交互会话在桌面确认。
 
 调用统计和日志保留在本机，可在 GemRelay 桌面面板查看。
 
@@ -102,7 +103,7 @@ npm run pack -- darwin arm64
 npm run pack -- linux x64
 ~~~
 
-macOS Intel 使用 `darwin x64`，Linux ARM 使用 `linux arm64`。打包目录为 `dist/`。如果从 Windows 为 Unix 系统生成归档，使用 `python scripts/portable-tar.py <构建目录> <输出.tar.gz>` 保留程序的可执行权限。当前发布流程不做代码签名、macOS 公证或自动发布；正式发 Release 前应配置供应链审查、签名和发布规则。
+macOS Intel 使用 `darwin x64`，Linux ARM 使用 `linux arm64`。macOS/Linux 的 PTY 原生模块在匹配目标平台和架构的机器上为 Electron 重建，不跨平台打包。Windows 使用管道，不需要 PTY 模块。打包目录默认为 `dist/`。当前发布流程不做代码签名、macOS 公证或自动发布。
 
 账户令牌、OAuth 会话、项目登记、下载的 CLI 都在各系统的应用数据目录，不进入 Git。不把 ngrok 二进制提交进仓库或随发布包再分发；客户端在本机首次启动时直接下载。仓库公开可读，尚未声明开源许可证。
 

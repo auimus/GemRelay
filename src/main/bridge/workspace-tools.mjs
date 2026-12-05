@@ -3,24 +3,29 @@ import { lstat, open, opendir, readFile, realpath, readdir, rename, unlink, writ
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { z } from 'zod';
+import ignore from 'ignore';
 import { WorkspaceBatchConflict, workspaceBatch } from './workspace-batch.mjs';
-import { inspectGitDiff, inspectGitStatus } from './workspace-git.mjs';
+import { inspectGitDiff, inspectGitStatus, inspectGitLog, inspectGitShow, inspectGitBlame } from './workspace-git.mjs';
+import { readLargeRange, createRegexSearch } from './workspace-text.mjs';
+import { parseTextPatch, applyTextHunks, TextPatchError } from './workspace-patch-text.mjs';
+import { workspaceImage } from './workspace-image.mjs';
 
 const maxBytes = 128 * 1024;
 const searchBudget = { entries: 2500, files: 256, bytes: 8 * 1024 * 1024, depth: 32 };
 const idSchema = z.string().regex(/^p-[a-f0-9]{12}$/);
 const pathSchema = z.string().min(1).max(1024);
 const lineNumber = z.number().int().min(1).max(maxBytes);
+const readLineNumber = z.number().int().min(1).max(16 * 1024 * 1024);
 const revisionSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const patchEdit = z.strictObject({ startLine: lineNumber, endLine: lineNumber,
   lines: z.array(z.string().max(maxBytes).regex(/^[^\r\n\0]*$/)).max(200) });
 const lineEdits = z.array(patchEdit).min(1).max(16);
 const fileContent = z.string().max(maxBytes);
-const batchChange = z.strictObject({ op: z.enum(['edit', 'create', 'delete', 'move']), path: pathSchema,
-  revision: revisionSchema.optional().describe('Required for edit, delete and move; from workspace_read.'),
+const batchChange = z.strictObject({ op: z.enum(['edit', 'create', 'delete', 'move', 'copy', 'replace']), path: pathSchema,
+  revision: revisionSchema.optional().describe('Required except for create; from workspace_read.'),
   edits: lineEdits.optional().describe('Required for edit only: non-overlapping 1-based inclusive ranges.'),
-  content: fileContent.optional().describe('Required for create only: the new file text.'),
-  to: pathSchema.optional().describe('Required for move only: the unused project-relative destination.') });
+  content: fileContent.optional().describe('Required for create and replace: the full new text.'),
+  to: pathSchema.optional().describe('Required for move and copy: the unused project-relative destination.') });
 const configSchema = z.object({
   version: z.literal(1),
   projects: z.array(z.object({ id: idSchema, name: z.string().min(1).max(100),
@@ -169,26 +174,38 @@ async function batchSnapshot(root, name) {
   return { target, parent, file: info ? { info, ...await readText(target, info, true) } : null };
 }
 
-async function prepareChange(root, { op, path: name, to, revision, edits, content }) {
-  if ((to !== undefined) !== (op === 'move') || (edits !== undefined) !== (op === 'edit') ||
-      (revision !== undefined) !== (op !== 'create') || (content !== undefined) !== (op === 'create'))
-    halt('Use revision and edits for edit, content for create, revision for delete, and revision and to for move.');
+async function prepareChange(root, { op, path: name, to, revision, edits, content, hunks }) {
+  const textOperation = op === 'textUpdate' || op === 'textDelete';
+  if (!textOperation && ((to !== undefined) !== (op === 'move' || op === 'copy') || (edits !== undefined) !== (op === 'edit') ||
+      (revision !== undefined) !== (op !== 'create') || (content !== undefined) !== (op === 'create' || op === 'replace')))
+    halt('Use revisions for existing files, edits for edit, content for create/replace, and to for move/copy.');
   const before = await batchSnapshot(root, name);
   const original = before.file;
-  if (op === 'create' ? !!original : !original || original.revision !== revision)
+  if (op === 'create' ? !!original : !original || (!textOperation && original.revision !== revision))
     halt('A destination already exists or a source revision changed. Read current files before previewing.');
+  if (textOperation) {
+    revision = original.revision;
+    if (op === 'textDelete') op = 'delete';
+    else { content = applyTextHunks(splitText(original.content), hunks); op = to ? 'move' : 'replace'; }
+  }
   const makeStep = (file, snapshot, after) => ({ path: file, before: snapshot, after });
   const excerpt = value => {
     const sample = value.slice(0, 600).split(/\r\n|\n|\r/, 5);
     return { lines: sample.slice(0, 4), previewTruncated: value.length > 600 || sample.length > 4 };
   };
   const summary = { op, path: name, changed: true, revision: original?.revision ?? null };
-  if (op === 'move') {
+  if (op === 'move' || op === 'copy') {
     const destination = await batchSnapshot(root, to);
-    if (destination.file) halt('The move destination already exists.');
-    const steps = [makeStep(to, destination, { bytes: original.bytes, revision, mode: original.info.mode & 0o777 }),
-      makeStep(name, before, null)];
-    return { steps, checks: steps, summary: { ...summary, to, resultingRevision: revision } };
+    if (destination.file) halt('The destination already exists.');
+    const bytes = content === undefined ? original.bytes : Buffer.from(content);
+    if (bytes.length > maxBytes || (content !== undefined && (bytes.includes(0) || decoder.decode(bytes) !== content)))
+      halt('Use UTF-8 text up to 128 KiB.');
+    const resultingRevision = sha(bytes);
+    const source = makeStep(name, before, null);
+    const steps = [{ ...makeStep(to, destination, { bytes, revision: resultingRevision, mode: original.info.mode & 0o777 }), guard: source }];
+    if (op === 'move') steps.push(source);
+    return { steps, checks: op === 'copy' ? [...steps, source] : steps, summary: { ...summary, to, resultingRevision,
+      ...(content !== undefined && { before: excerpt(original.content), after: excerpt(content) }) } };
   }
   if (op === 'delete') {
     const steps = [makeStep(name, before, null)];
@@ -199,7 +216,8 @@ async function prepareChange(root, { op, path: name, to, revision, edits, conten
     content = patch.content;
     summary.edits = patch.changes.slice(0, 6);
     summary.previewTruncated = patch.changes.length > 6 || summary.edits.some(edit => edit.previewTruncated);
-  } else summary.added = excerpt(content);
+  } else if (original) Object.assign(summary, { before: excerpt(original.content), after: excerpt(content) });
+  else summary.added = excerpt(content);
   const bytes = Buffer.from(content, 'utf8');
   if (bytes.length > maxBytes || bytes.includes(0) || decoder.decode(bytes) !== content) halt('Use UTF-8 text up to 128 KiB.');
   const resultingRevision = sha(bytes);
@@ -208,12 +226,28 @@ async function prepareChange(root, { op, path: name, to, revision, edits, conten
   return { checks, steps: changed ? checks : [], summary: { ...summary, changed, resultingRevision } };
 }
 
-async function walkWorkspaceFiles(root, directory, visit) {
+async function walkWorkspaceFiles(root, directory, visit, { respectGitignore = false, includeDirectories = false, descend = true } = {}) {
   const base = segments(directory);
   const start = await resolveProjectPath(root, base);
   if (!start.info.isDirectory()) halt('Expected a directory.');
   let entries = 0, skipped = 0, truncated = false;
-  async function walk(target, parts) {
+  async function rules(parts, inherited) {
+    if (!respectGitignore) return inherited;
+    const policy = await resolveProjectPath(root, [...parts, '.gitignore']).catch(() => null);
+    if (!policy?.info.isFile() || policy.info.size > 24 * 1024) return inherited;
+    try { return [...inherited, { depth: parts.length, matcher: ignore({ ignorecase: windows }).add((await readText(policy.target, policy.info)).content) }]; }
+    catch { return inherited; }
+  }
+  function ignored(parts, dir, policies) {
+    let result = false;
+    for (const { depth, matcher } of policies) {
+      const status = matcher.test(parts.slice(depth).join('/') + (dir ? '/' : ''));
+      if (status.ignored || status.unignored) result = status.ignored;
+    }
+    return result;
+  }
+  async function walk(target, parts, inherited) {
+    const policies = await rules(parts, inherited);
     const dir = await opendir(target);
     for await (const item of dir) {
       if (++entries > searchBudget.entries) return true;
@@ -222,11 +256,14 @@ async function walkWorkspaceFiles(root, directory, visit) {
       const next = [...parts, item.name];
       if (next.join('/').length > 1024) { skipped++; continue; }
       if (next.length > searchBudget.depth) { truncated = true; continue; }
+      if (ignored(next, item.isDirectory(), policies)) continue;
       let resolved;
       try { resolved = await resolveProjectPath(root, next); }
       catch { skipped++; continue; }
       if (resolved.info.isDirectory()) {
-        try { if (await walk(resolved.target, next)) return true; }
+        if (includeDirectories && await visit(resolved, next, base.length)) return true;
+        if (!descend) continue;
+        try { if (await walk(resolved.target, next, policies)) return true; }
         catch (error) {
           if (!['ENOENT', 'EACCES', 'EPERM', 'ENOTDIR'].includes(error.code)) throw error;
           skipped++;
@@ -237,15 +274,22 @@ async function walkWorkspaceFiles(root, directory, visit) {
     }
     return false;
   }
-  const stopped = await walk(start.target, base);
+  let inherited = [];
+  for (let i = 0; respectGitignore && i < base.length; i++) {
+    inherited = await rules(base.slice(0, i), inherited);
+    if (ignored(base.slice(0, i + 1), true, inherited)) return { skipped, truncated };
+  }
+  const stopped = await walk(start.target, base, inherited);
   return { skipped, truncated: stopped || truncated };
 }
 
-async function searchWorkspace(root, { directory, query, caseSensitive, limit }) {
+async function searchWorkspace(root, { directory, query, caseSensitive, limit, mode, respectGitignore }) {
   const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'u' : 'iu');
+  const regex = mode === 'regex' ? await createRegexSearch(query, caseSensitive).catch(error => halt(error.message)) : null;
   const matches = [];
   let scannedFiles = 0, bytes = 0, skipped = 0;
-  const walked = await walkWorkspaceFiles(root, directory, async (resolved, next) => {
+  let walked = { skipped: 0, truncated: false }, reason;
+  try { walked = await walkWorkspaceFiles(root, directory, async (resolved, next) => {
     const { size } = resolved.info;
     if (size > maxBytes) { skipped++; return false; }
     if (scannedFiles >= searchBudget.files || bytes + size > searchBudget.bytes) return true;
@@ -255,21 +299,30 @@ async function searchWorkspace(root, { directory, query, caseSensitive, limit })
     try { ({ content } = await readText(resolved.target, resolved.info)); }
     catch { skipped++; return false; }
     const { lines } = splitText(content);
-    for (let index = 0; index < lines.length; index++) {
+    const hits = regex ? await regex.match(lines, limit - matches.length + 1) : null;
+    const append = (index, column) => {
       const text = lines[index].text;
-      const hit = literal.exec(text);
-      if (!hit) continue;
       if (matches.length === limit) return true;
-      const from = Math.max(0, hit.index - 70);
-      matches.push({ path: next.join('/'), line: index + 1, column: hit.index + 1,
+      const from = Math.max(0, column - 70);
+      matches.push({ path: next.join('/'), line: index + 1, column: column + 1,
         snippet: (from ? '…' : '') + text.slice(from, from + 240) + (text.length > from + 240 ? '…' : '') });
+      return false;
+    };
+    if (hits) {
+      for (const [index, column] of hits) if (append(index, column)) return true;
+    } else for (let index = 0; index < lines.length; index++) {
+      const hit = literal.exec(lines[index].text);
+      if (hit && append(index, hit.index)) return true;
     }
     return false;
-  });
-  return { directory, matches, scannedFiles, skipped: walked.skipped + skipped, truncated: walked.truncated };
+  }, { respectGitignore }); } catch (error) {
+    if (error.code !== 'REGEX_TIMEOUT') throw error;
+    reason = 'regex_timeout';
+  } finally { await regex?.close(); }
+  return { directory, matches, scannedFiles, skipped: walked.skipped + skipped, truncated: walked.truncated || !!reason, ...(reason && { reason }) };
 }
 
-async function listWorkspaceFiles(root, directory, pattern, limit) {
+async function listWorkspaceFiles(root, directory, pattern, limit, respectGitignore) {
   const parts = pattern.split('/');
   if (parts.length > 20 || parts.some(part => !part || part === '.' || part === '..' ||
       /[\x00-\x1f\x7f\\:<>"|{}!+@()[\]]/.test(part) ||
@@ -281,13 +334,13 @@ async function listWorkspaceFiles(root, directory, pattern, limit) {
     if (files.length === limit) return true;
     files.push(next.join('/'));
     return false;
-  });
+  }, { respectGitignore });
   return { directory, files: files.sort(), truncated };
 }
 
 export const workspaceToolNames = ['workspace_projects', 'workspace_list', 'workspace_read', 'workspace_write',
   'workspace_search', 'workspace_patch', 'workspace_files', 'workspace_git_status', 'workspace_git_diff',
-  'workspace_preview_changes', 'workspace_apply_changes'];
+  'workspace_preview_changes', 'workspace_apply_changes', 'workspace_view_image', 'workspace_git_log', 'workspace_git_show', 'workspace_git_blame'];
 
 export async function authorizeWorkspaceFile(registryFile, projectId, relative, forWrite = false) {
   const project = (await registry(registryFile)).find(item => item.id === projectId);
@@ -298,6 +351,15 @@ export async function authorizeWorkspaceFile(registryFile, projectId, relative, 
   const { target } = await resolveProjectPath(root, parts);
   await readText(target); // Verify an eligible UTF-8 file before giving FastCtx a path.
   return target;
+}
+
+export async function authorizeWorkspaceDirectory(registryFile, projectId, directory = '.') {
+  const project = (await registry(registryFile)).find(candidate => candidate.id === projectId);
+  if (project?.access !== 'write') halt('Task execution requires a shared read/write project.');
+  const root = await projectRoot(project);
+  const location = await resolveProjectPath(root, segments(directory));
+  if (!location.info.isDirectory()) halt('Expected a project directory.');
+  return { root, cwd: location.target, name: project.name, identity: `${location.info.dev}:${location.info.ino}` };
 }
 
 export function workspaceWriteQueue() {
@@ -317,7 +379,7 @@ export function workspaceWriteQueue() {
 }
 
 export function workspaceTools(registryFile, onCall, backend, { recoveryDir = registryFile && path.join(path.dirname(registryFile), '.gemrelay-patch-recovery'),
-  signal, verifyToken, now, beforeStep, writeQueue = workspaceWriteQueue() } = {}) {
+  signal, verifyToken, now, beforeStep, encodeImage, writeQueue = workspaceWriteQueue() } = {}) {
   let searching = false;
   let inspectingGit = false;
   async function gitInspection(operation) {
@@ -337,7 +399,7 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
     return { project: match, root: await projectRoot(match) };
   }
   const asError = (error, fallback) => ({ isError: true, content: [{ type: 'text',
-    text: error instanceof WorkspaceError || error instanceof WorkspaceBatchConflict ? error.message
+    text: error instanceof WorkspaceError || error instanceof WorkspaceBatchConflict || error instanceof TextPatchError ? error.message
       : error.code === 'ENOENT' ? 'Project file or directory not found.' : fallback }] });
   const safe = fn => async args => {
     try { return message(await fn(args)); }
@@ -375,11 +437,23 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
         inputSchema: z.strictObject({}), annotations: readonly,
       }, safe(async () => ({ projects: (await registry(registryFile)).map(({ id, name, access }) => ({ id, name, access })) })));
       register('workspace_list', {
-        description: 'List one directory within a shared project. Relative paths use forward slashes; "." is the project root.',
+        description: 'List one directory or set recursive to include descendants. Paths use forward slashes; "." is the project root.',
         inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
-          offset: z.number().int().min(0).max(10000).default(0) }), annotations: readonly,
-      }, safe(async ({ projectId, directory, offset }) => {
+          offset: z.number().int().min(0).max(10000).default(0), recursive: z.boolean().default(false),
+          respectGitignore: z.boolean().default(false) }), annotations: readonly,
+      }, safe(async ({ projectId, directory, offset, recursive, respectGitignore }) => {
         const { root } = await get(projectId);
+        if (recursive || respectGitignore) {
+          const entries = [];
+          let found = 0, more = false;
+          const result = await walkWorkspaceFiles(root, directory, (item, parts, depth) => {
+            if (found++ < offset) return false;
+            if (entries.length === 100) return (more = true);
+            entries.push({ name: parts.slice(depth).join('/'), type: item.info.isDirectory() ? 'directory' : 'file' });
+            return false;
+          }, { respectGitignore, includeDirectories: true, descend: recursive });
+          return { projectId, directory, entries, nextOffset: more ? offset + 100 : null, truncated: result.truncated };
+        }
         const { target, info } = await resolveProjectPath(root, segments(directory));
         if (!info.isDirectory()) halt('Expected a directory.');
         const all = (await readdir(target, { withFileTypes: true }))
@@ -398,9 +472,10 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
       }));
       register('workspace_search', {
         title: 'Search shared project text',
-        description: 'Locate literal text in allowed UTF-8 project files and return relative paths, line numbers and snippets. Narrow the relative directory if results are truncated. Regular expressions are not interpreted.',
+        description: 'Locate text in allowed UTF-8 project files. Literal is the default; select regex for time-limited regular expressions. Narrow the directory if results are truncated.',
         inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
           query: z.string().min(1).max(120).regex(/^[^\r\n\0]+$/), caseSensitive: z.boolean().default(false),
+          mode: z.enum(['literal', 'regex']).default('literal'), respectGitignore: z.boolean().default(false),
           limit: z.number().int().min(1).max(100).default(25) }), annotations: readonly,
       }, safe(async args => {
         if (searching) halt('A project search is already running. Retry shortly.');
@@ -414,11 +489,12 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
         title: 'Find project files by name',
         description: 'List eligible text paths recursively by a relative glob with *, ? or **. Search in a narrower directory if truncated. Does not read file contents.',
         inputSchema: z.strictObject({ projectId: idSchema, directory: pathSchema.default('.'),
-          pattern: z.string().min(1).max(120).default('**/*'), limit: z.number().int().min(1).max(200).default(75) }),
+          pattern: z.string().min(1).max(120).default('**/*'), limit: z.number().int().min(1).max(200).default(75),
+          respectGitignore: z.boolean().default(false) }),
         annotations: readonly,
-      }, safe(async ({ projectId, directory, pattern, limit }) => {
+      }, safe(async ({ projectId, directory, pattern, limit, respectGitignore }) => {
         const { root } = await get(projectId);
-        return { projectId, ...await listWorkspaceFiles(root, directory, pattern, limit) };
+        return { projectId, ...await listWorkspaceFiles(root, directory, pattern, limit, respectGitignore) };
       }));
       register('workspace_git_status', {
         title: 'Inspect project Git status',
@@ -431,22 +507,61 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
       })));
       register('workspace_git_diff', {
         title: 'Inspect saved file changes against Git HEAD',
-        description: 'Show a bounded read-only diff for one project-relative text file against the last checked-out commit, including staged and unstaged edits together. Does not modify Git or the file.',
+        description: 'Show a bounded diff: saved (HEAD to disk), staged (HEAD to index), or unstaged (index to disk). Read-only.',
         inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema,
-          context: z.number().int().min(0).max(10).default(3) }), annotations: readonly,
-      }, safe(({ projectId, path: name, context }) => gitInspection(async () => {
+          context: z.number().int().min(0).max(10).default(3), view: z.enum(['saved', 'staged', 'unstaged']).default('saved') }), annotations: readonly,
+      }, safe(({ projectId, path: name, context, view }) => gitInspection(async () => {
         const { root } = await get(projectId);
         const parts = segments(name);
         if (!visibleFile(name)) halt('Use a project-relative path to a supported text file.');
-        const location = await resolveProjectPath(root, parts).catch(error => { if (error.code !== 'ENOENT') throw error; });
+        const location = view === 'staged' ? null : await resolveProjectPath(root, parts).catch(error => { if (error.code !== 'ENOENT') throw error; });
         const work = location ? (await readText(location.target, location.info)).content.replace(/^\uFEFF/, '') : null;
-        return { projectId, path: name, ...await inspectGitDiff(root, allowedPath, name, work, context) };
+        return { projectId, path: name, ...await inspectGitDiff(root, allowedPath, name, work, context, view) };
+      })));
+      register('workspace_git_log', {
+        description: 'List recent local commits, optionally for a supported project-relative text file. Does not contact remotes.',
+        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema.optional(), limit: z.number().int().min(1).max(50).default(20) }),
+        annotations: readonly,
+      }, safe(({ projectId, path: file, limit }) => gitInspection(async () => {
+        const { root } = await get(projectId);
+        if (file && !visibleFile(file)) halt('Use a project-relative path to a supported text file.');
+        return { projectId, ...await inspectGitLog(root, allowedPath, { file, limit }) };
+      })));
+      register('workspace_git_show', {
+        description: 'Review HEAD or a recent commit from workspace_git_log; return changed text paths or the first-parent diff for one file.',
+        inputSchema: z.strictObject({ projectId: idSchema, revision: z.string().regex(/^(HEAD|[0-9a-f]{40})$/).default('HEAD'),
+          path: pathSchema.optional(), context: z.number().int().min(0).max(10).default(3) }), annotations: readonly,
+      }, safe(({ projectId, revision, path: file, context }) => gitInspection(async () => {
+        const { root } = await get(projectId);
+        if (file && !visibleFile(file)) halt('Use a project-relative path to a supported text file.');
+        return { projectId, ...await inspectGitShow(root, allowedPath, visibleFile, { revision, file, context }) };
+      })));
+      register('workspace_git_blame', {
+        description: 'Attribute lines from HEAD through bounded first-parent history. Unresolved lines may be reported at merge or rename boundaries.',
+        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, startLine: lineNumber.default(1),
+          lineCount: z.number().int().min(1).max(100).default(30) }), annotations: readonly,
+      }, safe(({ projectId, path: name, startLine, lineCount }) => gitInspection(async () => {
+        const { root } = await get(projectId);
+        if (!visibleFile(name)) halt('Use a project-relative path to a supported text file.');
+        return { projectId, path: name, ...await inspectGitBlame(root, allowedPath, name, startLine, lineCount) };
       })));
       register('workspace_read', {
-        description: 'Read a UTF-8 project file up to 128 KiB. Optionally supply startLine and lineCount to read part of the file. The revision always identifies the full file.',
-        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, startLine: lineNumber.optional(),
+        description: 'Read a UTF-8 file up to 128 KiB, or supply a line range to stream a portion of a file up to 16 MiB. The revision always identifies the full file.',
+        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, startLine: readLineNumber.optional(),
           lineCount: z.number().int().min(1).max(300).optional() }), annotations: readonly,
       }, safe(async ({ projectId, path: name, startLine, lineCount }) => {
+        if (startLine !== undefined || lineCount !== undefined) {
+          const { root } = await get(projectId);
+          if (!visibleFile(name)) halt('Only supported text files may be read.');
+          const { target, info } = await resolveProjectPath(root, segments(name));
+          if (!info.isFile()) halt('Expected a text file.');
+          if (info.size > maxBytes) {
+            if (info.size > 16 * 1024 * 1024) halt('Streamed text reads are limited to 16 MiB.');
+            const result = await readLargeRange(target, info, startLine ?? 1, lineCount ?? 100)
+              .catch(() => halt('Streamed read failed. Check the line range, UTF-8 content and that the file did not change.'));
+            return { projectId, path: name, ...result };
+          }
+        }
         const verified = await projectText(projectId, name);
         if (startLine === undefined && lineCount === undefined) return { projectId, path: name, ...verified };
         const { lines } = splitText(verified.content);
@@ -456,6 +571,21 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
         return { projectId, path: name, content: joinLines(lines.slice(first - 1, last)), revision: verified.revision,
           startLine: first, endLine: last || null, totalLines: lines.length, nextLine: last < lines.length ? last + 1 : null };
       }));
+      register('workspace_view_image', {
+        description: 'Read a shared PNG or JPEG and return a bounded MCP image with metadata removed.',
+        inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, maxSize: z.number().int().min(64).max(1600).default(1200) }),
+        annotations: readonly,
+      }, async ({ projectId, path: name, maxSize }) => {
+        try {
+          const extension = path.posix.extname(name).toLowerCase();
+          if (!allowedPath(name) || !['.png', '.jpg', '.jpeg'].includes(extension)) halt('Use a project-relative PNG or JPEG path.');
+          const { root } = await get(projectId);
+          const { target, info } = await resolveProjectPath(root, segments(name));
+          const { bytes, width, height, mimeType } = await workspaceImage(target, info, extension, maxSize, encodeImage);
+          return { content: [{ type: 'image', data: bytes.toString('base64'), mimeType }],
+            structuredContent: { projectId, path: name, width, height, mimeType, size: bytes.length } };
+        } catch (error) { return asError(error, 'Image could not be opened or exceeds the supported size.'); }
+      });
       register('workspace_write', {
         description: 'Create or replace a UTF-8 text file in a read/write project. Use the exact revision from workspace_read, or null for a new file. Parent directories must exist.',
         inputSchema: z.strictObject({ projectId: idSchema, path: pathSchema, content: fileContent,
@@ -471,9 +601,13 @@ export function workspaceTools(registryFile, onCall, backend, { recoveryDir = re
       }, safe(args => args.dryRun ? patch(args) : serializeWrite(() => patch(args))));
       register('workspace_preview_changes', {
         title: 'Preview a batch of project file changes',
-        description: 'Default for multi-file changes. Preview 1–10 edits, creations, deletions or moves in one read/write project without saving. Use revisions from workspace_read and existing parent directories. Show the preview, indicate truncated excerpts, and ask the user to confirm before calling workspace_apply_changes.',
-        inputSchema: z.strictObject({ projectId: idSchema, changes: z.array(batchChange).min(1).max(10) }), annotations: readonly,
-      }, batchCall(({ projectId, changes }, owner, authorize) => batch.preview(projectId, changes, owner, authorize)));
+        description: 'Preview 1–10 file operations in one read/write project without saving. Pass structured changes or an anchored Begin Patch envelope, not both. Show the preview and ask the user to confirm before calling workspace_apply_changes.',
+        inputSchema: z.strictObject({ projectId: idSchema, changes: z.array(batchChange).min(1).max(10).optional(),
+          patchText: fileContent.optional() }), annotations: readonly,
+      }, batchCall(({ projectId, changes, patchText }, owner, authorize) => {
+        if ((changes === undefined) === (patchText === undefined)) halt('Supply either changes or patchText, not both.');
+        return batch.preview(projectId, changes ?? parseTextPatch(patchText), owner, authorize);
+      }));
       register('workspace_apply_changes', {
         title: 'Apply a confirmed batch of project file changes',
         description: 'Call only after the user explicitly confirmed this exact workspace_preview_changes result. Applies that preview only after rechecking revisions and permissions. If expired or conflicting, preview again and ask again. If recovery_required, stop and report the recovery ID. Do not substitute individual writes or FastCtx to skip this workflow.',

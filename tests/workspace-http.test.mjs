@@ -5,8 +5,10 @@ import { mkdir, mkdtemp, readFile, realpath, rm, link, symlink, writeFile, renam
 import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
+import { setTimeout as wait } from 'node:timers/promises';
 import path from 'node:path';
 import { createWorkspaceApp } from '../src/main/bridge/workspace-http.mjs';
+import { workspaceTaskStore } from '../src/main/bridge/workspace-tasks.mjs';
 
 test('confidential OAuth and project permissions are enforced on one stable MCP endpoint', async t => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), 'unified-ws-http-')));
@@ -26,10 +28,12 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   await link(path.join(outside, 'private-file.txt'), path.join(two, 'hard.txt'));
   await symlink(outside, path.join(two, 'linked-dir'), process.platform === 'win32' ? 'junction' : 'dir');
   let handler;
+  const taskSessions = [];
   const server = createServer((req, res) => handler(req, res));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => {
+    await Promise.all(taskSessions.map(session => session.close()));
     await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
     await rm(base, { recursive: true });
   });
@@ -38,8 +42,10 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   const redirect = 'https://oauth-redirect.googleusercontent.com/r/custom-mcp-fixture';
   let savedOAuth, controls;
   const storage = { load: () => savedOAuth, save: v => { savedOAuth = structuredClone(v); } };
+  const tasks = workspaceTaskStore({ file: path.join(base, 'task-profiles.json'), registry, save: writeFile });
   const trace = [];
-  const appConfig = { origin, registry, traceOAuth: event => trace.push(event), onManualClient: client => { controls = client; } };
+  const appConfig = { origin, registry, tasks, onTaskSession: session => taskSessions.push(session),
+    traceOAuth: event => trace.push(event), onManualClient: client => { controls = client; } };
   handler = createWorkspaceApp({ ...appConfig, storage });
   const go = (where, options) => fetch(loopback + where, { ...options, redirect: 'manual', signal: AbortSignal.timeout(5000) });
   const postJson = (where, payload, extra = {}) => go(where, { method: 'POST',
@@ -142,7 +148,7 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.equal(tool('workspace_preview_changes').annotations.readOnlyHint, true);
   const operationSchema = tool('workspace_preview_changes').inputSchema.properties.changes.items;
   assert.equal(operationSchema.oneOf, undefined);
-  assert.deepEqual(operationSchema.properties.op.enum, ['edit', 'create', 'delete', 'move']);
+  assert.deepEqual(operationSchema.properties.op.enum, ['edit', 'create', 'delete', 'move', 'copy', 'replace']);
   assert.equal(tool('workspace_apply_changes').annotations.destructiveHint, true);
   assert.equal(tool('workspace_apply_changes').annotations.readOnlyHint, false);
   const fileRevision = text => createHash('sha256').update(text).digest('hex');
@@ -182,6 +188,48 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   await assert.rejects(read('retire.txt'), { code: 'ENOENT' });
   assert.deepEqual((await run('workspace_apply_changes', batch)).structuredContent, applied);
   for (const response of [preview, applied]) assert.ok(!JSON.stringify(response).includes(base));
+  await t.test('OAuth MCP handoff applies a patch, reads real build diagnostics, then repairs the build',
+    { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: 30_000 }, async () => {
+      const projectId = p2.id, source = 'build-fixture.mjs';
+      const failing = 'console.error("fixture: missing configuration"); process.exitCode = 3;';
+      const repaired = 'console.log("fixture: build repaired");';
+      await writeFile(path.join(two, 'package.json'), JSON.stringify({ scripts: { build: 'node build-fixture.mjs' } }));
+      await tasks.enable(projectId, true);
+      const task = await tasks.add({ projectId, exe: process.execPath, npm: process.env.npm_execpath,
+        name: 'Fixture build', kind: 'build', recurring: true, autoApprove: true });
+      const available = (await run('workspace_task_list', { projectId })).structuredContent;
+      assert.equal(available.tasks[0].taskId, task.id);
+      assert.equal(available.tasks[0].approvalRequired, false);
+      assert.ok(!JSON.stringify(available).includes(process.execPath));
+      async function editWithPreview(change) {
+        const { previewId } = (await run('workspace_preview_changes', { projectId, changes: [change] })).structuredContent;
+        const result = await run('workspace_apply_changes', { projectId, previewId });
+        assert.equal(result.structuredContent?.status, 'applied', JSON.stringify(result));
+      }
+      async function build(stream) {
+        const request = await run('workspace_task_run', { projectId, taskId: task.id });
+        const jobId = request.structuredContent?.jobId;
+        assert.ok(jobId, JSON.stringify(request));
+        assert.equal((await run('workspace_task_output', { projectId, jobId, stream },
+          { authorization: 'Bearer ' + otherSession.access_token })).isError, true);
+        for (let i = 0; i < 120; i++) {
+          const result = await run('workspace_task_output', { projectId, jobId, stream });
+          assert.ok(result.structuredContent, JSON.stringify(result));
+          if (!['awaiting_approval', 'starting', 'running', 'stopping'].includes(result.structuredContent.status)) return result.structuredContent;
+          await wait(50);
+        }
+        assert.fail('Build did not finish in the fixture window.');
+      }
+      await editWithPreview({ op: 'create', path: source, content: failing });
+      const failedBuild = await build('stderr');
+      assert.equal(failedBuild.exitCode, 3);
+      assert.match(failedBuild.text, /missing configuration/);
+      const current = (await run('workspace_read', { projectId, path: source })).structuredContent;
+      await editWithPreview({ op: 'replace', path: source, revision: current.revision, content: repaired });
+      const successful = await build('stdout');
+      assert.equal(successful.exitCode, 0);
+      assert.match(successful.text, /build repaired/);
+    });
   await save([{ ...p2, access: 'read' }]);
   assert.equal((await run('workspace_read', { projectId: p1.id, path: 'README.md' })).isError, true);
   assert.equal((await run('workspace_write', { ...write, path: 'missing.txt', revision: null })).isError, true);

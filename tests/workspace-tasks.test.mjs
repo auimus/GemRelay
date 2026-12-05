@@ -1,0 +1,175 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { workspaceTaskSession, workspaceTaskStore } from '../src/main/bridge/workspace-tasks.mjs';
+import { launchWorkspaceTask } from '../src/main/bridge/task-process.mjs';
+
+const projectId = 'p-aa2211bb9900';
+async function until(fn) {
+  for (let i = 0; i < 120; i++) { const value = await fn(); if (value) return value; await wait(50); }
+  assert.fail('Task condition timed out.');
+}
+
+async function fixture(t, options = {}) {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-tasks-')));
+  const project = path.join(root, 'demo'), registry = path.join(root, 'projects.json');
+  await mkdir(project);
+  const permit = access => writeFile(registry, JSON.stringify({ version: 1, projects: [{ id: projectId, name: 'demo', path: project, access }] }));
+  await permit('write');
+  const store = workspaceTaskStore({ file: path.join(root, 'tasks.json'), registry, save: writeFile });
+  const controller = new AbortController();
+  const grant = new Set(['first', 'second']);
+  const session = workspaceTaskSession({ store, registry, signal: controller.signal, isAuthorized: key => grant.has(key), ...options });
+  t.after(async () => { controller.abort(); await session.close(); await rm(root, { recursive: true, force: true }); });
+  const handlers = new Map();
+  session.register({ registerTool(name, spec, run) { handlers.set(name, args => [spec, run, args]); } });
+  const call = async (tool, args, owner = 'first') => {
+    const [spec, run] = handlers.get('workspace_task_' + tool)(args);
+    return run(spec.inputSchema.parse({ projectId, ...args }), { authInfo: { extra: { workspaceGrant: owner } } });
+  };
+  return { project, root, grant, permit, store, session, call };
+}
+
+test('preset and temporary tasks enforce project scope, local consent, and grant ownership', async t => {
+  const started = [];
+  const f = await fixture(t, { launch: async spec => {
+    const done = Promise.withResolvers();
+    const process = { input: text => spec.onData('stdout', Buffer.from(text)), stop: () => done.resolve({ signal: 'SIGKILL' }), done: done.promise };
+    started.push(process);
+    spec.onData('stdout', Buffer.from('ready'));
+    return process;
+  } });
+  await writeFile(path.join(f.project, 'interactive.mjs'), 'console.log("fixture")');
+  const profile = await f.store.add({ projectId, name: 'Prompt fixture', exe: process.execPath,
+    args: ['interactive.mjs'], kind: 'program', io: 'pipe' });
+  assert.equal((await f.call('list', {})).structuredContent.enabled, false);
+  assert.equal((await f.call('run', { taskId: profile.id })).isError, true);
+  await f.store.enable(projectId, true);
+  const { jobId, status } = (await f.call('run', { taskId: profile.id })).structuredContent;
+  assert.equal(status, 'awaiting_approval');
+  assert.equal(started.length, 0);
+  assert.equal((await f.call('output', { jobId }, 'second')).isError, true);
+  assert.equal((await f.call('output', { jobId, projectId: 'p-000000000000' })).isError, true);
+  await f.session.decision(jobId, true);
+  await until(async () => (await f.call('output', { jobId })).structuredContent.status === 'running');
+  assert.equal((await f.call('input', { jobId, text: 'ping\n' })).isError, undefined);
+  const data = (await f.call('output', { jobId, offset: 5, limit: 2 })).structuredContent;
+  assert.equal(data.text, 'pi'); assert.equal(data.nextOffset, 7); assert.equal(data.hasMore, true);
+  assert.equal((await f.call('list', {})).structuredContent.tasks.length, 0);
+  assert.equal((await f.call('run', { taskId: profile.id })).isError, true);
+  f.grant.delete('first');
+  await until(() => f.session.localJobs()[0].status === 'revoked');
+  assert.equal((await f.call('output', { jobId })).isError, true);
+  await f.permit('read');
+  assert.equal((await f.call('list', {}, 'second')).structuredContent.enabled, false);
+});
+
+test('reviewed fixed npm tasks may start automatically, but changed manifests invalidate the registration', async t => {
+  let launches = 0;
+  const f = await fixture(t, { launch: async ({ args, onData }) => {
+    launches++;
+    assert.deepEqual(args.slice(1), ['run', 'build']);
+    onData('stderr', Buffer.from('fixture diagnostic'));
+    return { done: Promise.resolve({ exitCode: 2 }), stop() {} };
+  } });
+  const manifest = path.join(f.project, 'package.json'), npm = path.join(f.root, 'npm-cli.js');
+  await writeFile(manifest, '{"scripts":{"build":"fixture"}}');
+  await writeFile(npm, 'fixture');
+  await f.store.enable(projectId, true);
+  const profile = await f.store.add({ projectId, name: 'Build', exe: process.execPath, npm, kind: 'build', recurring: true, autoApprove: true });
+  const { jobId } = (await f.call('run', { taskId: profile.id })).structuredContent;
+  await until(async () => (await f.call('output', { jobId })).structuredContent.exitCode === 2);
+  assert.equal((await f.call('output', { jobId, stream: 'stderr' })).structuredContent.text, 'fixture diagnostic');
+  await writeFile(manifest, '{"scripts":{"build":"fixture changed"}}');
+  assert.equal((await f.call('run', { taskId: profile.id })).isError, true);
+  assert.equal(launches, 1);
+  await assert.rejects(f.store.add({ projectId, name: 'Inline', exe: process.execPath, kind: 'program', args: ['-e', '1+1'] }), /解释器/);
+  await assert.rejects(f.store.add({ projectId, name: 'Escape', exe: process.execPath, kind: 'program', cwd: '..', args: ['a.mjs'] }));
+});
+
+test('timeouts stop an active task and old output is bounded independently of exit status', { timeout: 15_000 }, async t => {
+  let stopped = false;
+  const f = await fixture(t, { launch: async ({ onData }) => {
+    const done = Promise.withResolvers();
+    onData('stdout', Buffer.from('x'.repeat(270 * 1024) + '终'));
+    return { done: done.promise, stop() { stopped = true; done.resolve({ signal: 'SIGKILL' }); } };
+  } });
+  await writeFile(path.join(f.project, 'job.mjs'), 'console.log("fixture")');
+  await f.store.enable(projectId, true);
+  const profile = await f.store.add({ projectId, exe: process.execPath, args: ['job.mjs'], name: 'Timed job', kind: 'program', timeout: 5 });
+  const { jobId } = (await f.call('run', { taskId: profile.id })).structuredContent;
+  await f.session.decision(jobId, true);
+  await until(() => f.session.localJobs()[0].status === 'running');
+  const head = (await f.call('output', { jobId })).structuredContent;
+  assert.ok(head.truncated && head.hasMore && head.availableFrom > 0);
+  const tail = (await f.call('output', { jobId, offset: 270 * 1024, limit: 1 })).structuredContent;
+  assert.equal(tail.text, '终');
+  await until(() => f.session.localJobs()[0].status === 'timeout');
+  assert.equal(stopped, true);
+});
+
+test('native task process sends pipe input and captures the output and exit code', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-process-')));
+  const program = path.join(root, 'pipe fixture.mjs');
+  await writeFile(program, `console.log('ready'); process.stdin.once('data', b => { console.log(JSON.stringify(b.toString())); process.exit(7); });`);
+  let output = '', errors = '';
+  const child = await launchWorkspaceTask({ exe: process.execPath, args: [program], cwd: root, io: 'pipe',
+    onData: (stream, bytes) => { if (stream === 'stdout') output += bytes; else errors += bytes; } });
+  t.after(async () => { child.stop(); await child.done; await rm(root, { recursive: true, force: true }); });
+  await until(() => output.includes('ready') || errors);
+  assert.equal(errors, '');
+  child.input('verified input\n');
+  assert.equal((await child.done).exitCode, 7);
+  assert.match(output, /verified input/);
+});
+
+test('cancelling a native task releases descendants that inherit its process group', { timeout: 25_000 }, async t => {
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-tree-')));
+  const program = path.join(root, 'parent.mjs');
+  const marker = path.join(root, 'heartbeat.txt');
+  await writeFile(path.join(root, 'child.mjs'), `import fs from 'node:fs'; setInterval(() => fs.appendFileSync('heartbeat.txt', 'tick\\n'), 30);`);
+  await writeFile(program, `import { spawn } from 'node:child_process'; spawn(process.execPath, ['child.mjs'], { stdio: 'inherit' }); setInterval(() => {}, 500);`);
+  const child = await launchWorkspaceTask({ exe: process.execPath, args: [program], cwd: root, io: 'none', onData() {} });
+  t.after(async () => { child.stop(); await child.done; await rm(root, { recursive: true, force: true }); });
+  await until(() => readFile(marker).catch(() => null));
+  child.stop();
+  await child.done;
+  const final = await readFile(marker, 'utf8');
+  await wait(220);
+  assert.equal(await readFile(marker, 'utf8'), final);
+});
+
+test('a desktop-registered npm build reads current project files and returns actual output',
+  { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: 25_000 }, async t => {
+    const f = await fixture(t);
+    await writeFile(path.join(f.project, 'package.json'), JSON.stringify({ scripts: { build: 'node build-fixture.mjs' } }));
+    const source = path.join(f.project, 'build-fixture.mjs');
+    await writeFile(source, 'console.log("old source")');
+    await f.store.enable(projectId, true);
+    const profile = await f.store.add({ projectId, name: 'Actual npm build', kind: 'build', exe: process.execPath,
+      npm: process.env.npm_execpath, recurring: true, autoApprove: true });
+    await writeFile(source, 'console.log("updated source on disk")');
+    const result = await f.call('run', { taskId: profile.id });
+    assert.ok(result.structuredContent?.jobId, JSON.stringify(result));
+    const end = await until(async () => {
+      const { structuredContent: data } = await f.call('output', { jobId: result.structuredContent.jobId });
+      return data?.status === 'exited' && data;
+    });
+    assert.equal(end.exitCode, 0);
+    assert.match(end.text, /updated source on disk/);
+  });
+
+test('POSIX PTY opens an interactive program and forwards text in packaged Electron ABI',
+  { skip: process.platform === 'win32' || process.env.GEMRELAY_TEST_PTY !== '1', timeout: 15_000 }, async t => {
+    let output = '';
+    const child = await launchWorkspaceTask({ exe: '/bin/cat', args: [], cwd: await realpath(tmpdir()), io: 'pty',
+      onData: (_, chunk) => { output += chunk; } });
+    t.after(async () => { child.stop(); await child.done; });
+    child.input('pty-fixture\n');
+    await until(() => output.split('pty-fixture').length >= 3);
+    child.stop();
+    await child.done;
+  });

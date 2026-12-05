@@ -12,6 +12,7 @@ ngrok-agent.yml
 antigravity-projects.json
 antigravity-access-plan.json
 settings.json
+.gemrelay-task-profiles.json
 gemrelay-activity.json
 **/ngrok.exe
 .DS_Store
