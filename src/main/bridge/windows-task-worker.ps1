@@ -42,6 +42,7 @@ public static class RelayJob {
     StringBuilder command, IntPtr attributes, IntPtr threadAttributes, bool inheritHandles, uint flags,
     IntPtr environment, string cwd, ref Startup startup, out ProcessInfo process);
   [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr handle, uint timeout);
+  [DllImport("kernel32", SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
   [DllImport("kernel32", SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
   public static void Attach() {
     IntPtr job = CreateJobObject(IntPtr.Zero, null);
@@ -55,7 +56,7 @@ public static class RelayJob {
     }
     // Keep the non-inheritable handle open until the supervisor exits, including on cancellation.
   }
-  public static int Run(string executable, string arguments, string cwd) {
+  public static int Run(string executable, string arguments, string cwd, string readyMarker) {
     Startup startup = new Startup();
     startup.Size = (uint)Marshal.SizeOf(typeof(Startup));
     startup.Flags = 0x100; // STARTF_USESTDHANDLES.
@@ -66,17 +67,23 @@ public static class RelayJob {
         !SetHandleInformation(startup.Error, 1, 1)) throw new InvalidOperationException("Could not inherit task I/O.");
     var command = new StringBuilder("\"" + executable + "\" " + arguments);
     ProcessInfo child;
-    if (!CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08000000, IntPtr.Zero, cwd, ref startup, out child))
+    // CREATE_NO_WINDOW | CREATE_SUSPENDED. Keep child stderr behind the startup acknowledgement.
+    if (!CreateProcess(executable, command, IntPtr.Zero, IntPtr.Zero, true, 0x08000004, IntPtr.Zero, cwd, ref startup, out child))
       throw new InvalidOperationException("Could not start the registered program.");
-    CloseHandle(child.Thread);
     try {
+      byte[] readyBytes = Encoding.ASCII.GetBytes(readyMarker);
+      using (var output = Console.OpenStandardError()) {
+        output.Write(readyBytes, 0, readyBytes.Length);
+        output.Flush();
+      }
+      if (ResumeThread(child.Thread) == 0xffffffff) throw new InvalidOperationException("Could not resume the registered program.");
       WaitForSingleObject(child.Process, 0xffffffff);
       uint exitCode;
       if (!GetExitCodeProcess(child.Process, out exitCode)) throw new InvalidOperationException("Task exit code unavailable.");
       return unchecked((int)exitCode);
-    } finally { CloseHandle(child.Process); }
+    } finally { CloseHandle(child.Thread); CloseHandle(child.Process); }
   }
 }
 '@
 [RelayJob]::Attach()
-exit [RelayJob]::Run($spec.exe, $spec.arguments, $spec.cwd)
+exit [RelayJob]::Run($spec.exe, $spec.arguments, $spec.cwd, $spec.marker)

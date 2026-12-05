@@ -5,13 +5,15 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { workspaceTaskSession, workspaceTaskStore } from '../src/main/bridge/workspace-tasks.mjs';
-import { launchWorkspaceTask } from '../src/main/bridge/task-process.mjs';
+import { launchWorkspaceTask, windowsStartupTimeoutMs } from '../src/main/bridge/task-process.mjs';
 import { findTaskToolchain } from '../src/main/bridge/task-toolchain.mjs';
 
 const projectId = 'p-aa2211bb9900';
-async function until(fn) {
-  for (let i = 0; i < 120; i++) { const value = await fn(); if (value) return value; await wait(50); }
-  assert.fail('Task condition timed out.');
+const nativeWait = process.platform === 'win32' ? windowsStartupTimeoutMs + 10_000 : 8_000;
+async function until(fn, timeout = 8_000, message = () => 'Task condition timed out.') {
+  const deadline = performance.now() + timeout;
+  do { const value = await fn(); if (value) return value; await wait(50); } while (performance.now() < deadline);
+  assert.fail(message());
 }
 
 async function fixture(t, { findToolchain, ...options } = {}) {
@@ -169,7 +171,30 @@ test('timeouts stop an active task and old output is bounded independently of ex
   assert.equal(stopped, true);
 });
 
-test('native task process sends pipe input and captures the output and exit code', { timeout: 25_000 }, async t => {
+test('a task remains starting until the process supervisor confirms launch', async t => {
+  const ready = Promise.withResolvers(), done = Promise.withResolvers(), spawned = Promise.withResolvers();
+  const f = await fixture(t, { launch: async () => {
+    spawned.resolve();
+    return { ready: ready.promise, done: done.promise, stop: () => done.resolve({ signal: 'SIGKILL' }) };
+  } });
+  await writeFile(path.join(f.project, 'job.mjs'), 'console.log("fixture")');
+  await f.store.enable(projectId, true);
+  const profile = await f.store.add({ projectId, exe: process.execPath, args: ['job.mjs'], name: 'Delayed launch', kind: 'program' });
+  const { jobId } = (await f.call('run', { taskId: profile.id })).structuredContent;
+  await f.session.decision(jobId, true);
+  try {
+    await spawned.promise;
+    await wait(30);
+    assert.equal((await f.call('output', { jobId })).structuredContent.status, 'starting');
+    ready.resolve(true);
+    await until(() => f.session.localJobs()[0].status === 'running');
+  } finally {
+    ready.resolve(false);
+    done.resolve({ exitCode: 0 });
+  }
+});
+
+test('native task process sends pipe input and captures the output and exit code', { timeout: nativeWait + 5_000 }, async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-process-')));
   const program = path.join(root, 'pipe fixture.mjs');
   await writeFile(program, `console.log('ready'); process.stdin.once('data', b => { console.log(JSON.stringify(b.toString())); process.exit(7); });`);
@@ -177,22 +202,40 @@ test('native task process sends pipe input and captures the output and exit code
   const child = await launchWorkspaceTask({ exe: process.execPath, args: [program], cwd: root, io: 'pipe',
     onData: (stream, bytes) => { if (stream === 'stdout') output += bytes; else errors += bytes; } });
   t.after(async () => { child.stop(); await child.done; await rm(root, { recursive: true, force: true }); });
-  await until(() => output.includes('ready') || errors);
+  if (child.ready && !await child.ready) assert.fail(`Native startup failed: ${JSON.stringify(await child.done)} ${errors.slice(-600)}`);
+  await until(() => output.includes('ready') || errors, nativeWait, () => `Native program did not announce readiness: ${errors.slice(-600)}`);
   assert.equal(errors, '');
   child.input('verified input\n');
   assert.equal((await child.done).exitCode, 7);
   assert.match(output, /verified input/);
 });
 
-test('cancelling a native task releases descendants that inherit its process group', { timeout: 25_000 }, async t => {
+test('the Windows supervisor reports a failed program launch with diagnostics',
+  { skip: process.platform !== 'win32', timeout: nativeWait + 5_000 }, async t => {
+    const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-missing-program-')));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    let errors = '';
+    const child = await launchWorkspaceTask({ exe: path.join(root, 'missing.exe'), args: [], cwd: root, io: 'none',
+      onData: (stream, bytes) => { if (stream === 'stderr') errors += bytes; } });
+    assert.equal(await child.ready, false);
+    const result = await child.done;
+    assert.equal(result.error, true);
+    assert.equal(result.reason, 'supervisor_startup_failed', errors.slice(-600));
+    assert.match(errors, /Could not start the registered program/);
+  });
+
+test('cancelling a native task releases descendants that inherit its process group', { timeout: nativeWait + 5_000 }, async t => {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-tree-')));
   const program = path.join(root, 'parent.mjs');
   const marker = path.join(root, 'heartbeat.txt');
   await writeFile(path.join(root, 'child.mjs'), `import fs from 'node:fs'; setInterval(() => fs.appendFileSync('heartbeat.txt', 'tick\\n'), 30);`);
   await writeFile(program, `import { spawn } from 'node:child_process'; spawn(process.execPath, ['child.mjs'], { stdio: 'inherit' }); setInterval(() => {}, 500);`);
-  const child = await launchWorkspaceTask({ exe: process.execPath, args: [program], cwd: root, io: 'none', onData() {} });
+  let errors = '';
+  const child = await launchWorkspaceTask({ exe: process.execPath, args: [program], cwd: root, io: 'none',
+    onData: (stream, bytes) => { if (stream === 'stderr') errors += bytes; } });
   t.after(async () => { child.stop(); await child.done; await rm(root, { recursive: true, force: true }); });
-  await until(() => readFile(marker).catch(() => null));
+  if (child.ready && !await child.ready) assert.fail(`Native startup failed: ${JSON.stringify(await child.done)} ${errors.slice(-600)}`);
+  await until(() => readFile(marker).catch(() => null), nativeWait, () => `Descendant did not start: ${errors.slice(-600)}`);
   child.stop();
   await child.done;
   const final = await readFile(marker, 'utf8');
@@ -201,7 +244,7 @@ test('cancelling a native task releases descendants that inherit its process gro
 });
 
 test('a desktop-registered npm build reads current project files and returns actual output',
-  { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: 25_000 }, async t => {
+  { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: nativeWait + 5_000 }, async t => {
     const f = await fixture(t);
     await writeFile(path.join(f.project, 'package.json'), JSON.stringify({ scripts: { build: 'node build-fixture.mjs' } }));
     const source = path.join(f.project, 'build-fixture.mjs');
@@ -212,10 +255,13 @@ test('a desktop-registered npm build reads current project files and returns act
     await writeFile(source, 'console.log("updated source on disk")');
     const result = await f.call('run', { taskId: profile.id });
     assert.ok(result.structuredContent?.jobId, JSON.stringify(result));
+    const jobId = result.structuredContent.jobId;
     const end = await until(async () => {
-      const { structuredContent: data } = await f.call('output', { jobId: result.structuredContent.jobId });
-      return data?.status === 'exited' && data;
-    });
+      const { structuredContent: data } = await f.call('output', { jobId });
+      return data && !['awaiting_approval', 'starting', 'running', 'stopping'].includes(data.status) && data;
+    }, nativeWait);
+    const diagnostic = (await f.call('output', { jobId, stream: 'stderr' })).structuredContent?.text;
+    assert.equal(end.status, 'exited', `${end.reason ?? end.status}: ${diagnostic?.slice(-600)}`);
     assert.equal(end.exitCode, 0);
     assert.match(end.text, /updated source on disk/);
   });

@@ -224,9 +224,12 @@ export function workspaceTaskSession({ store, registry, isAuthorized, signal, on
       if (!process) return;
       job.process = process;
       if (closed || job.reason) process.stop();
-      else job.status = 'running';
-      const { exitCode, error, signal } = await process.done;
-      finish(job, job.reason || (error || signal ? 'failed' : 'exited'), exitCode);
+      const ready = !process.ready || await process.ready;
+      if (ready && !closed && !job.reason) job.status = 'running';
+      const { exitCode, error, signal, reason } = await process.done;
+      const status = job.reason || (!ready || error || signal ? 'failed' : 'exited');
+      job.reason ??= reason;
+      finish(job, status, exitCode);
     } catch { finish(job, job.reason || 'failed'); }
   }
   const watchdog = setInterval(async () => {

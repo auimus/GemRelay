@@ -9,6 +9,9 @@ import { setTimeout as wait } from 'node:timers/promises';
 import path from 'node:path';
 import { createWorkspaceApp } from '../src/main/bridge/workspace-http.mjs';
 import { workspaceTaskStore } from '../src/main/bridge/workspace-tasks.mjs';
+import { windowsStartupTimeoutMs } from '../src/main/bridge/task-process.mjs';
+
+const nativeBuildWait = process.platform === 'win32' ? windowsStartupTimeoutMs + 10_000 : 8_000;
 
 test('confidential OAuth and project permissions are enforced on one stable MCP endpoint', async t => {
   const base = await realpath(await mkdtemp(path.join(tmpdir(), 'unified-ws-http-')));
@@ -190,7 +193,7 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.deepEqual((await run('workspace_apply_changes', batch)).structuredContent, applied);
   for (const response of [preview, applied]) assert.ok(!JSON.stringify(response).includes(base));
   await t.test('OAuth MCP handoff applies a patch, reads real build diagnostics, then repairs the build',
-    { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: 30_000 }, async () => {
+    { skip: !process.env.npm_execpath?.endsWith('npm-cli.js'), timeout: 2 * nativeBuildWait + 10_000 }, async () => {
       const projectId = p2.id, source = 'build-fixture.mjs';
       const failing = 'console.error("fixture: missing configuration"); process.exitCode = 3;';
       const repaired = 'console.log("fixture: build repaired");';
@@ -213,22 +216,26 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
         assert.equal((await run('read_output', { projectId, command_id },
           { authorization: 'Bearer ' + otherSession.access_token })).isError, true);
         await taskSessions[0].decision(command_id, true);
-        for (let i = 0; i < 120; i++) {
+        const deadline = performance.now() + nativeBuildWait;
+        let last;
+        do {
           const result = await run('read_output', { projectId, command_id });
           assert.ok(result.structuredContent, JSON.stringify(result));
-          if (!['awaiting_approval', 'starting', 'running', 'stopping'].includes(result.structuredContent.status)) return result.structuredContent;
+          last = result.structuredContent;
+          if (!['awaiting_approval', 'starting', 'running', 'stopping'].includes(last.status)) return last;
           await wait(50);
-        }
-        assert.fail('Build did not finish in the fixture window.');
+        } while (performance.now() < deadline);
+        assert.fail(`Build did not finish in ${nativeBuildWait} ms. Last status: ${last.status}. ${last.stderr?.text?.slice(-600) ?? ''}`);
       }
+      const diagnostic = build => `${build.status}${build.reason ? ` (${build.reason})` : ''}: ${build.stderr?.text?.slice(-600) ?? ''}`;
       await editWithPreview({ op: 'create', path: source, content: failing });
       const failedBuild = await build();
-      assert.equal(failedBuild.exit_code, 3);
+      assert.equal(failedBuild.exit_code, 3, diagnostic(failedBuild));
       assert.match(failedBuild.stderr.text, /missing configuration/);
       const current = (await run('workspace_read', { projectId, path: source })).structuredContent;
       await editWithPreview({ op: 'replace', path: source, revision: current.revision, content: repaired });
       const successful = await build();
-      assert.equal(successful.exit_code, 0);
+      assert.equal(successful.exit_code, 0, diagnostic(successful));
       assert.match(successful.stdout.text, /build repaired/);
     });
   await save([{ ...p2, access: 'read' }]);
