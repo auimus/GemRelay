@@ -97,8 +97,8 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.equal((await form('/token', tokenFields)).status, 400);
   const auth = { authorization: 'Bearer ' + result.access_token };
   let id = 0;
-  const rpc = async (method, params) => {
-    const reply = await postJson('/mcp', { jsonrpc: '2.0', id: ++id, method, params }, auth);
+  const rpc = async (method, params, headers = auth) => {
+    const reply = await postJson('/mcp', { jsonrpc: '2.0', id: ++id, method, params }, headers);
     assert.equal(reply.status, 200);
     return (await reply.json()).result;
   };
@@ -107,7 +107,7 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.deepEqual(initialized.serverInfo.icons, [{ src: origin + '/gemrelay-icon.png', mimeType: 'image/png', sizes: ['256x256'] }]);
   assert.match(initialized.instructions, /shared projects/i);
   assert.doesNotMatch(initialized.instructions, /DBX/);
-  const run = (name, args = {}) => rpc('tools/call', { name, arguments: args });
+  const run = (name, args = {}, headers) => rpc('tools/call', { name, arguments: args }, headers);
   const listed = await run('workspace_projects');
   assert.deepEqual(listed.structuredContent.projects.map(x => x.id), [p1.id, p2.id]);
   assert.ok(!JSON.stringify(listed).includes(base));
@@ -121,6 +121,61 @@ test('confidential OAuth and project permissions are enforced on one stable MCP 
   assert.equal(await readFile(path.join(two, 'README.md'), 'utf8'), 'beta edited');
   assert.equal((await run('workspace_write', write)).isError, true);
   assert.ok((await run('workspace_write', { ...write, path: 'new.txt', revision: null })).structuredContent.reference);
+  const workspaceCatalog = (await rpc('tools/list', {})).tools;
+  assert.equal(workspaceCatalog.find(tool => tool.name === 'workspace_patch').annotations.destructiveHint, true);
+  const section = (await run('workspace_read', { projectId: p2.id, path: 'new.txt', startLine: 1, lineCount: 1 })).structuredContent;
+  assert.equal(section.content, 'beta edited');
+  const patch = { projectId: p2.id, path: 'new.txt', revision: section.revision,
+    edits: [{ startLine: 1, endLine: 1, lines: ['edited through MCP'] }] };
+  assert.equal((await run('workspace_patch', patch)).structuredContent.wouldChange, true);
+  assert.equal(await readFile(path.join(two, 'new.txt'), 'utf8'), 'beta edited');
+  assert.equal((await run('workspace_patch', { ...patch, dryRun: false })).structuredContent.changed, true);
+  assert.equal(await readFile(path.join(two, 'new.txt'), 'utf8'), 'edited through MCP');
+  assert.match(initialized.instructions, /explicit user confirmation/);
+  const tool = name => workspaceCatalog.find(item => item.name === name);
+  assert.equal(tool('workspace_preview_changes').annotations.readOnlyHint, true);
+  const operationSchema = tool('workspace_preview_changes').inputSchema.properties.changes.items;
+  assert.equal(operationSchema.oneOf, undefined);
+  assert.deepEqual(operationSchema.properties.op.enum, ['edit', 'create', 'delete', 'move']);
+  assert.equal(tool('workspace_apply_changes').annotations.destructiveHint, true);
+  assert.equal(tool('workspace_apply_changes').annotations.readOnlyHint, false);
+  const fileRevision = text => createHash('sha256').update(text).digest('hex');
+  const read = name => readFile(path.join(two, name), 'utf8');
+  await writeFile(path.join(two, 'retire.txt'), 'obsolete');
+  const changes = [
+    { op: 'edit', path: 'README.md', revision: fileRevision('beta edited'), edits: [{ startLine: 1, endLine: 1, lines: ['batch edit'] }] },
+    { op: 'move', path: 'new.txt', to: 'moved.txt', revision: fileRevision('edited through MCP') },
+    { op: 'delete', path: 'retire.txt', revision: fileRevision('obsolete') },
+    { op: 'create', path: 'added.txt', content: 'new file' },
+  ];
+  const preview = (await run('workspace_preview_changes', { projectId: p2.id, changes })).structuredContent;
+  assert.equal(preview.status, 'preview');
+  assert.deepEqual(preview.changes.map(change => change.op), ['edit', 'move', 'delete', 'create']);
+  assert.equal(preview.changes[0].edits[0].after[0], 'batch edit');
+  assert.equal(await read('README.md'), 'beta edited');
+  assert.equal(await read('retire.txt'), 'obsolete');
+  await assert.rejects(read('moved.txt'), { code: 'ENOENT' });
+  await assert.rejects(read('added.txt'), { code: 'ENOENT' });
+  const batch = { projectId: p2.id, previewId: preview.previewId };
+  assert.equal((await run('workspace_apply_changes', { ...batch, changes })).isError, true);
+  assert.equal((await run('workspace_apply_changes', { ...batch, projectId: p1.id })).structuredContent.status, 'invalid_preview');
+  const otherCallback = new URL((await authorize({})).headers.get('location'));
+  const otherSession = await (await form('/token', { ...tokenFields, code: otherCallback.searchParams.get('code') })).json();
+  assert.equal((await run('workspace_apply_changes', batch, { authorization: 'Bearer ' + otherSession.access_token }))
+    .structuredContent.status, 'invalid_preview');
+  const refreshResponse = await form('/token', { client_id: client.client_id, client_secret: client.client_secret,
+    grant_type: 'refresh_token', refresh_token: result.refresh_token });
+  assert.equal(refreshResponse.status, 200);
+  const fresh = { authorization: 'Bearer ' + (await refreshResponse.json()).access_token };
+  const applied = (await run('workspace_apply_changes', batch, fresh)).structuredContent;
+  assert.equal(applied.status, 'applied');
+  assert.equal(await read('README.md'), 'batch edit');
+  assert.equal(await read('moved.txt'), 'edited through MCP');
+  assert.equal(await read('added.txt'), 'new file');
+  await assert.rejects(read('new.txt'), { code: 'ENOENT' });
+  await assert.rejects(read('retire.txt'), { code: 'ENOENT' });
+  assert.deepEqual((await run('workspace_apply_changes', batch)).structuredContent, applied);
+  for (const response of [preview, applied]) assert.ok(!JSON.stringify(response).includes(base));
   await save([{ ...p2, access: 'read' }]);
   assert.equal((await run('workspace_read', { projectId: p1.id, path: 'README.md' })).isError, true);
   assert.equal((await run('workspace_write', { ...write, path: 'missing.txt', revision: null })).isError, true);

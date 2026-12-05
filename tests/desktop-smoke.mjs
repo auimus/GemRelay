@@ -105,6 +105,26 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   await fs.writeFile(path.join(root, 'activity-logs.png'), (await win.webContents.capturePage()).toPNG());
   await evalPage('const filter = document.querySelector("#activity-outcome"); filter.value = "failure"; filter.dispatchEvent(new Event("change", {bubbles:true}))');
   await expect('document.querySelectorAll(".log-table tbody tr").length === 1 && document.querySelector(".log-table tbody").textContent.includes("workspace_read")', 'failure filter');
+  await click('[data-page="projects"]');
+  await click('[data-action="add"]');
+  await expect('!!document.querySelector("[data-edit]")', 'add a batch test project');
+  await click('[data-edit]');
+  await expect('document.querySelector("#modal")?.open', 'open batch test project sheet');
+  await click('#modal button[value="permission"]');
+  await expect('document.querySelector("#modal-title")?.textContent.includes("允许修改")', 'confirm batch test project write permission');
+  await click('#modal button[value="confirm"]');
+  await expect('document.querySelector(".projects tbody .pill")?.textContent === "读写"', 'allow batch writes');
+  const { projects: [{ id: projectId }] } = (await call('workspace_projects')).structuredContent;
+  const projectPath = path.join(root, '测试项目');
+  const preview = (await call('workspace_preview_changes', { projectId, changes: [
+    { op: 'create', path: 'first.txt', content: 'first' }, { op: 'create', path: 'second.txt', content: 'second' },
+  ] })).structuredContent;
+  assert.equal(preview.status, 'preview');
+  await assert.rejects(fs.readFile(path.join(projectPath, 'first.txt')), { code: 'ENOENT' });
+  const applied = (await call('workspace_apply_changes', { projectId, previewId: preview.previewId })).structuredContent;
+  assert.equal(applied.status, 'applied');
+  assert.equal(await fs.readFile(path.join(projectPath, 'first.txt'), 'utf8'), 'first');
+  assert.equal(await fs.readFile(path.join(projectPath, 'second.txt'), 'utf8'), 'second');
   await click('[data-page="settings"]');
   await click('[data-action="startDiagnostics"]');
   await expect('!document.querySelector("[data-action=copyDiagnostics]").disabled', 'diagnostics activated');
@@ -157,6 +177,7 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
     'PASS Manual Gemini OAuth: setup, separate copy actions, and no credentials exposed to renderer.\n' +
     'PASS OAuth diagnostics: opt-in, root discovery captured, query excluded from copied report.\n' +
     'PASS Overview setup, local analytics and log filter: authenticated real loopback tool calls render and can be filtered.\n' +
+    'PASS Batch preview and apply: authenticated loopback requests use the desktop-selected project and only write after apply.\n' +
     'PASS GitHub release check: starts only on request, distinguishes no release from an update, and opens a validated GitHub page without stopping the bridge.\n' +
     'PASS Windows desktop lifecycle: closing window hides UI without stopping the actual loopback MCP server, reopen preserves it, explicit stop shuts it down, explicit quit exits.\n');
   await click('#modal button[value="confirm"]');

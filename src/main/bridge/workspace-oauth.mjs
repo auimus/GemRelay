@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { InvalidGrantError, InvalidRequestError, InvalidTokenError } from '@modelcontextprotocol/sdk/server/auth/errors.js';
 
 const callbackHosts = new Set(['oauth-redirect.googleusercontent.com', 'oauth-redirect-sandbox.googleusercontent.com',
@@ -88,7 +88,10 @@ export function workspaceOAuth({ origin, storage }) {
       prune(sessions);
       const grant = tokens.get(token), session = sessions.get(grant?.session);
       if (!session) throw new InvalidTokenError('Invalid or expired token');
-      return { token, clientId: session.client, scopes: ['mcp'], expiresAt: Math.floor(grant.expires / 1000), resource };
+      // Stable across access-token refresh, without passing the refresh credential to tool handlers.
+      const workspaceGrant = createHash('sha256').update(session.id).digest('hex');
+      return { token, clientId: session.client, scopes: ['mcp'], expiresAt: Math.floor(grant.expires / 1000),
+        resource, extra: { workspaceGrant } };
     },
     async revokeToken(client, { token }) {
       const id = sessions.has(token) ? token : tokens.get(token)?.session;

@@ -107,25 +107,29 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
     return pending;
   }
   const listTools = async (id, refresh) => (await catalogFor(byId(id), refresh)).tools;
-  async function invoke(id, name, args = {}, projectId) {
+  async function invoke(id, name, args = {}, projectId, serializeWrite) {
     const item = byId(id);
     const entry = await catalogFor(item);
     const { client, tools } = entry;
     if (!tools.some(t => t.name === name)) throw Error('This tool is not available. List the MCP tools first.');
-    if (item.name === 'fastctx') {
-      if (!projectId) throw Error('Select a GemRelay project ID for FastCtx.');
-      if (name === 'inspect_local_file') {
-        if (Array.isArray(args.files) || typeof args.file_path !== 'string' || args.view || args.pdf_mode || args.pages)
-          throw Error('FastCtx requires one project-relative text file.');
-        args = { ...args, file_path: await authorizeWorkspaceFile(registry, projectId, args.file_path) };
-      } else {
-        if (typeof args.path !== 'string' || args.glob || args.fallback_encoding)
-          throw Error('FastCtx replace requires one project-relative text file.');
-        args = { ...args, path: await authorizeWorkspaceFile(registry, projectId, args.path, args.dry_run !== true) };
+    const call = async () => {
+      if (item.name === 'fastctx') {
+        if (!projectId) throw Error('Select a GemRelay project ID for FastCtx.');
+        if (name === 'inspect_local_file') {
+          if (Array.isArray(args.files) || typeof args.file_path !== 'string' || args.view || args.pdf_mode || args.pages)
+            throw Error('FastCtx requires one project-relative text file.');
+          args = { ...args, file_path: await authorizeWorkspaceFile(registry, projectId, args.file_path) };
+        } else {
+          if (typeof args.path !== 'string' || args.glob || args.fallback_encoding)
+            throw Error('FastCtx replace requires one project-relative text file.');
+          args = { ...args, path: await authorizeWorkspaceFile(registry, projectId, args.path, args.dry_run !== true) };
+        }
       }
-    }
-    if (closed || toolCache.get(id) !== entry) throw Error('This tool catalog changed. List the MCP tools again.');
-    return client.callTool({ name, arguments: args }, undefined, { timeout: 25000 });
+      if (closed || toolCache.get(id) !== entry) throw Error('This tool catalog changed. List the MCP tools again.');
+      return client.callTool({ name, arguments: args }, undefined, { timeout: 25000 });
+    };
+    return serializeWrite && item.name === 'fastctx' && name === 'replace' && args.dry_run !== true
+      ? serializeWrite(call) : call();
   }
   return {
     servers: () => [...catalog.servers.values()].map(item => ({
@@ -162,7 +166,7 @@ export async function upstreamHub({ registry, inventory = discover, connectTo = 
   };
 }
 
-export function registerUpstream(mcp, hub, onToolCall) {
+export function registerUpstream(mcp, hub, onToolCall, serializeWrite) {
   const observe = async (name, kind, started, response) => {
     try { await onToolCall?.({ tool: name, kind, success: !response.isError, durationMs: Math.round(performance.now() - started) }); }
     catch { /* Statistics cannot change the tool result. */ }
@@ -209,7 +213,7 @@ export function registerUpstream(mcp, hub, onToolCall) {
       if (!args || typeof args !== 'object' || Array.isArray(args)) return failure('argumentsJson must be a JSON object.');
     }
     let response;
-    try { response = await hub.invoke(server, tool, args, projectId); }
+    try { response = await hub.invoke(server, tool, args, projectId, serializeWrite); }
     catch (error) {
       const detail = error.message;
       response = failure(/^(?:This Antigravity MCP|This tool is not available|This tool catalog changed|Select a GemRelay|FastCtx requires|FastCtx replace requires|The project|Use a project-relative)/.test(detail)

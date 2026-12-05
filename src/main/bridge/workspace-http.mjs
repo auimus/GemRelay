@@ -12,7 +12,7 @@ import { iconPath } from '../icons.mjs';
 
 const iconRoute = '/gemrelay-icon.png';
 const relayIcon = readFileSync(iconPath('gemrelay.png'));
-const workspaceInstructions = 'GemRelay provides scoped access to shared projects on this computer. Workspace operations use a registered project ID and enforce its current read/write permissions.';
+const workspaceInstructions = 'GemRelay provides scoped access to shared projects on this computer, including directory listing, line-range reads, single-file patches, and previewable batch edits. Workspace operations use a registered project ID and enforce its current read/write permissions. For multi-file changes, always first call workspace_preview_changes, show the planned changes, then wait for explicit user confirmation before calling workspace_apply_changes with that preview ID. Do not use separate writes or FastCtx to skip the preview and confirmation.';
 const extensionInstructions = ' It also supports discovery and invocation of supported Antigravity tools, including DBX database connections and queries when configured, and reading local Skill instructions. Previously discovered tool names and schemas can be reused within the conversation; GemRelay validates available tools and upstream permissions still apply.';
 const metadataRoot = '/.well-known/oauth-protected-resource';
 const traceStages = new Map([
@@ -43,7 +43,8 @@ function authorizationFailure(res) {
   return 'OAuth 请求被拒绝';
 }
 
-export function createWorkspaceApp({ origin, registry, health, storage, onManualClient, traceOAuth, onToolCall, extensions }) {
+export function createWorkspaceApp({ origin, registry, health, storage, onManualClient, traceOAuth, onToolCall, extensions,
+  recoveryDir, signal, writeQueue }) {
   const base = new URL(origin);
   if (base.protocol !== 'https:' ||
      base.pathname !== '/' || base.search || base.hash || base.username || base.password) throw Error('Invalid HTTPS origin');
@@ -75,7 +76,8 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
   app.use(mcpAuthRouter({ provider, issuerUrl: base, resourceServerUrl: resource,
     resourceName: 'GemRelay', scopesSupported: ['mcp'], tokenOptions: opts,
     authorizationOptions: opts, revocationOptions: opts }));
-  const tools = workspaceTools(registry, onToolCall, fastctxWorkspace(extensions));
+  const tools = workspaceTools(registry, onToolCall, fastctxWorkspace(extensions),
+    { recoveryDir, signal, writeQueue, verifyToken: token => provider.verifyAccessToken(token) });
   const origins = new Set([base.origin, 'https://gemini.google.com', 'https://gemini.google']);
   const requireToken = requireBearerAuth({ verifier: provider, requiredScopes: ['mcp'], expectedResource: resource,
     resourceMetadataUrl: metadata.href });
@@ -104,7 +106,7 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
     res.once('close', () => { void mcp.close().catch(() => {}); });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     tools.register(mcp);
-    if (extensions) registerUpstream(mcp, extensions, onToolCall);
+    if (extensions) registerUpstream(mcp, extensions, onToolCall, tools.serializeWrite);
     await mcp.connect(transport);
     await transport.handleRequest(req, res, req.body);
   });

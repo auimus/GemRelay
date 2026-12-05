@@ -115,7 +115,8 @@ function geminiAuth() {
     '<span class="setup-state">' + pill(manual ? 'green' : 'neutral', manual ? '凭据已生成' : '首次配置') + '</span></summary>' +
     '<div class="connect-guide"><ol><li>复制上方 MCP 地址，在 Gemini 的「关联应用」里添加自定义应用。</li>' +
     '<li>展开「其他设置」，复制重定向 URI 并粘贴到下方，生成客户端凭据。</li>' +
-    '<li>把客户端 ID 和密钥填回 Gemini，确认关联并保存；之后在对话中用 <code>@GemRelay</code> 选择应用。</li></ol>' +
+    '<li>把客户端 ID 和密钥填回 Gemini，确认关联并保存；之后在对话中用 <code>@GemRelay</code> 选择应用。</li>' +
+    '<li>批量改文件时先看 Gemini 给出的预览，确认后再应用。建议把「Apply a confirmed batch of project file changes」设为「始终询问」。</li></ol>' +
     button('打开 Gemini 关联应用', 'gemini', 'external', 'secondary') + '</div>' +
     '<form id="manual-oauth-form"><fieldset' + (online ? '' : ' disabled') + '>' +
     '<label for="oauth-redirect">Gemini 重定向 URI</label><div class="redirect-input">' +

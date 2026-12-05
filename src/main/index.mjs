@@ -212,7 +212,19 @@ function reopen() {
   if (!win.isVisible()) win.show();
   win.focus();
 }
-app.on('before-quit', () => { quitting = true; tunnel?.stop(); tray?.destroy(); });
+let drainingWrites = false;
+app.on('before-quit', event => {
+  quitting = true;
+  if (drainingWrites) { event.preventDefault(); return; }
+  tunnel?.stop();
+  if (tunnel?.hasPendingWrites) {
+    event.preventDefault();
+    drainingWrites = true;
+    void tunnel.drainWrites().finally(() => { drainingWrites = false; app.quit(); });
+    return;
+  }
+  tray?.destroy();
+});
 app.on('second-instance', reopen);
 app.on('activate', reopen);
 app.whenReady().then(boot).catch(e => {

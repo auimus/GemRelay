@@ -2,6 +2,8 @@
 
 把本机的项目交给 Gemini 继续编辑，同时在桌面端管理哪些项目可读、可写。内置的 ngrok 集成使用账户分配的免费 HTTPS 域名；切换项目、更改权限和重启隧道都不需要换地址。
 
+[首次连接](#第一次使用) · [功能与使用指南](./docs/usage.md) · [多文件补丁示例](./docs/usage.md#多文件补丁先预览再应用) · [失败回滚与手动恢复](./docs/usage.md#失败回滚与手动恢复)
+
 ## 工作原理
 
 <p align="center">
@@ -10,7 +12,7 @@
 
 **Gemini 发请求 → ngrok 转发 → 本机 GemRelay 验证授权并分发。** ngrok 提供 HTTPS 入口，OAuth 授权由 GemRelay 验证。
 
-- **读写共享项目**：用项目 ID 切换目录，不用换 MCP 地址。桌面面板可设置读写权限，默认只读；配置 FastCtx 后优先由它处理文件读写。
+- **读写共享项目**：用项目 ID 切换目录，不用换 MCP 地址。桌面面板可设置读写权限，默认只读；内置批量预览和回滚，FastCtx 仅作为可选的单文件后端。
 - **调用 Antigravity 工具**：例如 Gemini 要查看 DBX 提供哪些能力，GemRelay 会向本机 DBX 获取工具列表。调用时，DBX 仍按自己的连接与权限执行。
 - **读取 Skill 说明**：Gemini 可以参考 Skill 的 `SKILL.md`，GemRelay 不会运行其中的脚本。
 
@@ -32,11 +34,21 @@
 
 系统有安全存储时，Authtoken 和 Gemini OAuth 会话加密落地；同一域名重启可继续使用未过期会话。Linux 缺少可用密钥库时，不明文持久化，重启需要重新录入及授权。
 
-## 项目权限
+## 项目文件与权限
+
+**基础文件工具随 GemRelay 自带。** 只想让 Gemini 操作你选中的本机项目，不需要安装 Antigravity、FastCtx 或 Git。Antigravity MCP 和 Skill 是按需启用的扩展，不影响基础文件工具。
+
+例如直接在 Gemini 说：「读取 Demo 项目的 README.md 和 docs/guide.md，先展示你打算修改的内容，等我确认再应用。」可以先用 `workspace_projects` 选择项目，再用 `workspace_list` 列目录，或用 `workspace_read` 读取相对路径。`workspace_read` 支持按行读取，返回的 `revision` 始终对应完整文件。
+
+**批量变更**每次限一个读写项目、最多 10 项。支持 `edit`（`path`、`revision`、`edits`）、`create`（`path`、`content`）、`delete`（`path`、`revision`）和 `move`（`path`、`to`、`revision`）。使用项目相对路径和 `workspace_read` 返回的完整文件版本；父目录须已存在，目标文件不得被覆盖，路径不得重复。预览有内容截断标记，`previewId` 仅在原 OAuth 授权和项目下有效，10 分钟后过期。建议在 Gemini 关联应用里把批量应用工具设为「始终询问」。
+
+若应用中途失败，GemRelay 会倒序还原它已经修改的文件。收到 `recovery_required` 时，先停止编辑，到本机 GemRelay 应用数据目录（与 `antigravity-projects.json` 同级）的 `.gemrelay-patch-recovery/<recoveryId>/` 查看 `manifest.recovery` 和对应的 `*.original` 备份；先与当前文件对比，再手动恢复，保留其他编辑器的改动。断电或进程被强制终止后不自动恢复。
+
+批量预览与失败回滚参考了 [Coding Tools MCP](https://github.com/xyTom/coding-tools-mcp) 的工作流，按 GemRelay 的项目权限模型独立实现。
 
 - `workspace_list` 和 `workspace_read` 操作本机登记的目录；`workspace_write` 只允许在读写项目中新增或替换受支持的 UTF-8 文本文件。写入已有文件时要提供读取返回的 revision。
 - 移除项目只撤销访问，不删除文件。权限每次调用重新读取；同一个目录及互相包含的目录不会重复共享。
-- 连接会经过 ngrok 和 Gemini。不要选择不应外传的目录；文件名和扩展名筛选不是秘密扫描器。已配置 FastCtx 时，`workspace_read` 使用 FastCtx 读取，`workspace_write` 经 FastCtx 写入暂存文件再校验并提交；权限和 revision 检查仍由 GemRelay 执行。
+- 连接会经过 ngrok 和 Gemini。不要选择不应外传的目录；文件名和扩展名筛选不是秘密扫描器。批量变更始终由 GemRelay 原生处理。配置 FastCtx 后，旧的单文件读写接口可让它读取文件或写暂存文件，权限、版本和最终写入检查仍由 GemRelay 执行。
 - 旧 Windows 面板可通过 **项目管理 → 导入旧清单** 导入 `antigravity-projects.json`，保留 ID，重新按只读登记。不同电脑的本地路径需要重新选择。
 
 ## Antigravity MCP 与调用记录

@@ -7,6 +7,7 @@ import path from 'node:path';
 import { gunzipSync, inflateRawSync } from 'node:zlib';
 import { setTimeout as wait } from 'node:timers/promises';
 import { createWorkspaceApp } from './bridge/workspace-http.mjs';
+import { workspaceWriteQueue } from './bridge/workspace-tools.mjs';
 
 const maxBytes = 96 * 1024 * 1024;
 const isWindows = process.platform === 'win32';
@@ -102,6 +103,7 @@ const errorText = code => code === 'ERR_NGROK_105' || code === 'ERR_NGROK_4018'
   : '隧道未连通，请核对 Authtoken、域名和网络后重试。';
 
 export function tunnelController({ folder, registry, change, vault, onToolCall, createExtensions, getBinary = getAgent, spawnAgent = spawn, probe = fetch }) {
+  const writeQueue = workspaceWriteQueue();
   let active, state = { phase: 'offline', message: '桥接已停止' };
   const update = next => { state = next; change(next); };
   function close(run) {
@@ -122,6 +124,8 @@ export function tunnelController({ folder, registry, change, vault, onToolCall, 
     return active;
   }
   return {
+    get hasPendingWrites() { return writeQueue.pending; },
+    drainWrites: writeQueue.drain,
     snapshot: () => state,
     manualClientStatus: () => state.phase === 'online' ? active?.manualClient?.status() : undefined,
     setupManualClient: redirect => getManualClient().setup(redirect),
@@ -151,6 +155,7 @@ export function tunnelController({ folder, registry, change, vault, onToolCall, 
         if (run.abort.signal.aborted) await run.extensions?.close();
         run.abort.signal.throwIfAborted();
         const app = createWorkspaceApp({ origin: endpoint, registry, health: marker, storage, onToolCall, extensions: run.extensions,
+          recoveryDir: path.join(folder, '.gemrelay-patch-recovery'), signal: run.abort.signal, writeQueue,
           onManualClient: controls => { run.manualClient = controls; },
           traceOAuth: event => {
             if (!run.diagnostics) return;
