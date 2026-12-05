@@ -31,58 +31,64 @@
 
 ## 任务与终端
 
-1. 在 **任务与终端** 选择读写项目，点 **启用任务执行**。只为信任的项目开启；工作目录不是沙盒，任务以当前系统用户运行，并可能修改磁盘或联网。
-2. 登记 **npm run build** 或 **npm run test** 时，选择本机的 `node.exe`（macOS/Linux 为 `node`）和 `npm-cli.js`，并填入包含 `package.json` 的项目相对目录。参数由预设固定；Node 和 npm 是项目工具链，不是运行 GemRelay 本身的依赖。
-3. 登记其他程序时，使用 **登记开发程序**，参数填 JSON 字符串数组。例如用 `node` 启动当前项目脚本时，参数填 `["script.mjs"]`。取消勾选 **保存为长期任务**，该任务 ID 只可启动一次且十分钟后失效。临时任务和交互任务必须在桌面逐次确认；固定非交互 npm 预设可显式勾选免确认，程序、工作目录或构建清单变更后须重新登记。
-4. 回到 Gemini 使用以下提示词。GemRelay 面板可以通过任务记录审批、查看输出或取消。MCP 从不中转调用者提供的 Shell 命令，也不透传任意环境变量。Windows 只支持管道交互；macOS/Linux 还可给登记的开发程序选择 PTY。这里不开放通用 Shell 或 REPL。
+1. 在 **任务与终端** 选择读写项目，点 **启用任务执行**。
+2. 在 Gemini 直接说要运行 `npm run build` 或 `npm test`。GemRelay 自动查找本机 Node.js 和 npm，在项目根目录执行；根目录的 `package.json` 须定义对应脚本。
+3. 在桌面 **执行记录** 确认启动。Gemini 会用同一个命令编号读取输出和退出码。只为信任的项目开启；工作目录不是沙盒，项目脚本以当前系统用户运行。
 
-> 在 Demo 项目查找已经登记的构建任务，用 GemRelay 发起。如果等待确认，先告诉我，不要重试启动。运行结束后读取错误输出和退出码，指出要修的文件；修改前先给我看补丁预览。
+> 在 Demo 项目运行 `npm run build`。如果在等我确认，就告诉我，不要重新启动。结束后把退出码和报错发给我。
 
-> 在 Demo 项目启动我已登记的交互测试程序，等我在桌面确认后读取它的第一条提示。若程序要求选择测试档位，发送 `2` 并换行；结束后报告退出码。若我说停止，就取消当前任务。
+常用命令不需要登记任务或填写程序路径。如系统找不到 Node/npm、构建目录不在项目根目录，或要使用其他程序，再展开 **高级设置**。已有登记照常使用，按精确任务名调用；重名时用 `workspace_task_list` 和原有任务 ID 接口。Windows 的交互使用管道，macOS/Linux 还支持 PTY。
+
+<details>
+<summary>高级任务怎么登记</summary>
+
+- 固定构建或测试：选择本机 Node 程序和 `npm-cli.js`，填包含 `package.json` 的项目相对目录。只有长期、非交互的固定构建和测试可以勾选免重复确认。
+- 自定义程序：选程序，参数填 JSON 字符串数组，例如 `["script.mjs"]`。交互任务需要逐次确认；取消「保存为长期任务」可登记十分钟内有效的一次性任务。
+
+</details>
 
 | 工具 | 用途 |
 | --- | --- |
-| `workspace_task_list` | 用项目 ID 查询可用任务 ID、是否支持 PTY 和审批要求。 |
-| `workspace_task_run` | 用项目 ID 和任务 ID 发起，返回 `jobId`；`awaiting_approval` 还未启动。 |
-| `workspace_task_output` | 用项目 ID、`jobId` 和 `stream` 查看状态、退出码与输出。按各流的 `nextOffset` 继续分页；`truncated` 表明请求的前段已被淘汰。PTY 的合流在 `stdout`。 |
-| `workspace_task_input` | 向已批准且正在运行的交互程序发送文本或换行。 |
-| `workspace_task_cancel` | 取消本授权发起的待确认或运行任务并停止受管进程树。 |
+| `exec_command` | 请求固定 npm 命令或按 `taskName` 启动高级设置中登记的程序；返回 `command_id`。`awaiting_approval` 表示还没启动。 |
+| `read_output` | 用项目 ID 和命令编号读取状态、退出码及标准输出和错误输出。长输出用 `stream`、`offset` 按返回的 `nextOffset` 继续读。 |
+| `write_stdin` | 给已确认的交互程序发送文本或换行。 |
+| `kill_command` | 取消自己的待确认请求或停止该命令。 |
 
-默认超时 5 分钟，最长 10 分钟。结束后在内存保留输出 10 分钟；停止连接、撤权或退出会清理相关任务。调用日志不持久化命令参数、输入或输出正文。
+默认超时 5 分钟，结束后的输出在内存保留 10 分钟。工具交互参考 [Server Control MCP](https://github.com/Gengetau/server-control-mcp#工具列表上游-18-项)，GemRelay 使用自己的桌面审批和项目范围。
 
 <details>
 <summary>查看 MCP 请求示例</summary>
 
-把项目 ID 换成实际共享的项目；先从列表取得 `taskId`，然后从启动结果取得 `jobId`。每个请求只传下方 JSON 对象。待确认时继续查询原任务，不要用启动工具重新发起。
+把项目 ID 换成实际项目。发起后使用返回的 `command_id` 查询同一个命令，不需要先查询任务列表。
 
-`workspace_task_list`：
+`exec_command`：
 
 ```json
-{"projectId":"p-123456789abc"}
+{"projectId":"p-123456789abc","cmd":"npm run build"}
 ```
 
-`workspace_task_run`：
+`read_output`：
 
 ```json
-{"projectId":"p-123456789abc","taskId":"<列表返回的 taskId>"}
+{"projectId":"p-123456789abc","command_id":"<exec_command 返回的编号>"}
 ```
 
-`workspace_task_output`（后续请求把 `offset` 改为该输出流返回的 `nextOffset`）：
+`exec_command`（已在高级设置登记的交互程序）：
 
 ```json
-{"projectId":"p-123456789abc","jobId":"<启动返回的 jobId>","stream":"stderr","offset":0}
+{"projectId":"p-123456789abc","taskName":"交互测试"}
 ```
 
-`workspace_task_input`（仅在已获准的交互测试程序等待此类输入时）：
+`write_stdin`（仅当已获准的交互程序在等输入时）：
 
 ```json
-{"projectId":"p-123456789abc","jobId":"<启动返回的 jobId>","text":"2\n"}
+{"projectId":"p-123456789abc","command_id":"<exec_command 返回的编号>","chars":"2\n"}
 ```
 
-`workspace_task_cancel`：
+`kill_command`：
 
 ```json
-{"projectId":"p-123456789abc","jobId":"<启动返回的 jobId>"}
+{"projectId":"p-123456789abc","command_id":"<exec_command 返回的编号>"}
 ```
 
 </details>

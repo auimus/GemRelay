@@ -198,6 +198,10 @@ dialog::backdrop { background:#070914a8 }
 .activity-warning { color:#f3d59e; padding:8px 3px 12px; font-size:12px }
 .task-panel { margin-bottom:16px }
 .task-panel h2 { margin:0; font-size:17px }
+.task-project-row { justify-content:space-between; flex-wrap:wrap }
+.task-quick { margin-top:16px; border-top:1px solid #30374c; padding-top:14px }
+.task-quick p { margin:6px 0 0 }
+#task-advanced > summary,.task-exec-detail > summary { cursor:pointer }
 .task-panel select { color:var(--text); background:#101525; border:1px solid #36415c; border-radius:8px; padding:9px; font:inherit }
 .task-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:12px; margin:16px 0 }
 .task-fields label { display:grid; gap:6px; align-content:start; min-width:0 }

@@ -136,25 +136,27 @@ export async function smoke(win, root, fs, { reopen, tunnel, qaTransport, trayAv
   await expect('document.querySelector("#modal-title")?.textContent.includes("启用任务")', 'task enable is explicit');
   await click('#modal button[value="confirm"]');
   await expect('!!document.querySelector("[data-task-action=disable]")', 'enable task execution');
+  assert.equal(await evalPage('document.querySelector("#task-advanced").open'), false);
+  assert.match(await evalPage('document.querySelector(".task-quick").textContent'), /npm run build/);
+  await click('#task-advanced > summary');
   await evalPage(`(() => { const f = document.querySelector('#task-form');
     f.elements.namedItem('name').value = 'Desktop fixture';
     f.elements.namedItem('kind').value = 'program';
     f.elements.namedItem('exe').value = ${JSON.stringify(app.getPath('exe'))};
     f.requestSubmit(); })()`);
   await expect('document.querySelector(".task-profiles")?.textContent.includes("Desktop fixture")', 'register desktop task');
-  const task = (await call('workspace_task_list', { projectId })).structuredContent.tasks[0];
-  const job = (await call('workspace_task_run', { projectId, taskId: task.taskId })).structuredContent;
+  const job = (await call('exec_command', { projectId, taskName: 'Desktop fixture' })).structuredContent;
   assert.equal(job.status, 'awaiting_approval');
   await expect('!!document.querySelector("[data-task-action=approve]")', 'MCP prompts for desktop approval');
   await click('[data-task-action="approve"]');
   let taskOutput;
   for (let attempt = 0; attempt < 20; attempt++) {
-    taskOutput = (await call('workspace_task_output', { projectId, jobId: job.jobId })).structuredContent;
+    taskOutput = (await call('read_output', { projectId, command_id: job.command_id })).structuredContent;
     if (taskOutput.status === 'exited') break;
     await wait(60);
   }
   assert.equal(taskOutput?.status, 'exited');
-  assert.equal(taskOutput.text, 'desktop task fixture output\n');
+  assert.equal(taskOutput.stdout.text, 'desktop task fixture output\n');
   await click('[data-page="settings"]');
   await click('[data-action="startDiagnostics"]');
   await expect('!document.querySelector("[data-action=copyDiagnostics]").disabled', 'diagnostics activated');

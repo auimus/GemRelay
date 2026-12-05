@@ -35,6 +35,7 @@ const state = { page: 'overview', projects: [], settings: {}, status: { phase: '
   setupOpen: null, activity: null, logFilters: { query: '', outcome: 'all' }, checkingUpdates: false, updateResult: null };
 let catalog, selected = '', timer;
 let taskProject = '', taskData = { config: { enabled: false, profiles: [] }, jobs: [] };
+let taskAdvanced = false;
 
 function toast(text, bad = false) {
   const node = $('#toast');
@@ -249,7 +250,7 @@ function renderBridgeStatus() {
 }
 const jobLabels = { awaiting_approval: '待确认', starting: '启动中', running: '运行中', stopping: '停止中', exited: '已退出',
   denied: '已拒绝', cancelled: '已取消', timeout: '超时', failed: '启动或执行失败', revoked: '授权已撤销', expired: '已过期',
-  configuration_changed: '配置已变更，请重新登记' };
+  configuration_changed: '配置已变更，请重新发起' };
 const taskButtons = (text, action, id, cls = 'secondary') => '<button class="button ' + cls + '" type="button" data-task-action="' +
   action + '" data-task-id="' + esc(id) + '">' + esc(text) + '</button>';
 function taskRows(open = new Set()) {
@@ -257,9 +258,11 @@ function taskRows(open = new Set()) {
   return rows.length ? rows.map(job => '<details class="surface task-item" data-job="' + esc(job.jobId) + '"' +
     (job.status === 'awaiting_approval' || open.has(job.jobId) ? ' open' : '') +
     '><summary>' + esc(job.name) + ' · ' + esc(jobLabels[job.status] ?? job.status) +
-    (job.exitCode === null ? '' : ' · 退出码 ' + esc(job.exitCode)) + '</summary><p class="break"><code>' + esc(job.profile.exe) + '</code></p>' +
-    '<p class="break">工作目录：' + esc(state.projects.find(p => p.id === job.projectId)?.path ?? '') + ' / ' + esc(job.profile.cwd) +
-    ' · 参数：<code>' + esc(JSON.stringify(job.profile.kind === 'program' ? job.profile.args : [job.profile.npm, 'run', job.profile.kind])) + '</code></p>' +
+    (job.exitCode === null ? '' : ' · 退出码 ' + esc(job.exitCode)) + '</summary><p class="break">项目：' +
+    esc(state.projects.find(p => p.id === job.projectId)?.name ?? job.projectId) +
+    (job.profile.cwd === '.' ? '' : ' / ' + esc(job.profile.cwd)) + '</p>' +
+    '<details class="task-exec-detail"><summary>程序与参数</summary><p class="break"><code>' + esc(job.profile.exe) + '</code></p>' +
+    '<p class="break"><code>' + esc(JSON.stringify(job.profile.kind === 'program' ? job.profile.args : [job.profile.npm, 'run', job.profile.kind])) + '</code></p></details>' +
     (job.status === 'awaiting_approval' ? '<div class="row-actions">' + taskButtons('允许启动', 'approve', job.jobId, 'primary') +
       taskButtons('拒绝', 'deny', job.jobId) + '</div>' : job.status === 'running' || job.status === 'starting' ?
       taskButtons('取消任务', 'cancel', job.jobId) : '') +
@@ -283,12 +286,20 @@ function taskPanel() {
   const config = taskData.config;
   const project = state.projects.find(p => p.id === taskProject);
   const options = state.projects.map(p => '<option value="' + esc(p.id) + '"' + (p.id === taskProject ? ' selected' : '') + '>' + esc(p.name) + '</option>').join('');
-  return head('任务与终端', '按项目登记构建、测试和交互程序，由 Gemini 按任务 ID 调用。') +
-    '<section class="surface settings task-panel"><label>共享项目<select id="task-project"><option value="">请选择</option>' + options + '</select></label>' +
+  const enabled = config.enabled && project?.access === 'write';
+  return head('任务与终端', '启用项目后，在 Gemini 里直接发出构建或测试请求。') +
+    '<section class="surface settings task-panel"><div class="row-actions task-project-row"><label>共享项目 <select id="task-project"><option value="">请选择</option>' + options + '</select></label>' +
     (project ? '<div class="row-actions">' + pill(config.enabled && project.access === 'write' ? 'green' : 'neutral',
       config.enabled && project.access === 'write' ? '允许发起任务' : '任务执行已关闭') +
-      taskButtons(config.enabled ? '关闭任务执行' : '启用任务执行', config.enabled ? 'disable' : 'enable', project.id) + '</div>' : '') +
-    '<p class="thin">仅为你信任的读写项目开启。工作目录不是操作系统沙盒，任务可能修改磁盘或联网。</p>' +
+      (project.access === 'write' ? taskButtons(config.enabled ? '关闭任务执行' : '启用任务执行', config.enabled ? 'disable' : 'enable', project.id,
+        enabled ? 'secondary' : 'primary') : '') + '</div>' : '') + '</div>' +
+    (project?.access === 'read' ? '<p class="thin">请先在项目管理中将这个项目设为读写。</p>' : '') +
+    '<div class="task-quick"><h2>常用命令</h2><p>GemRelay 自动查找本机 Node.js 和 npm。</p><p>在 Gemini 说：<strong>在「' +
+    esc(project?.name ?? '我的项目') + '」里运行 <code>npm run build</code>（或 <code>npm test</code>），然后告诉我结果。</strong></p>' +
+    '<p class="thin">在下方确认后，命令才会在项目根目录启动。</p></div></section>' +
+    '<section class="surface settings task-panel"><div class="row-actions"><h2>执行记录</h2>' + taskButtons('刷新', 'refresh', '') +
+    '</div><div id="task-jobs">' + taskRows() + '</div></section>' +
+    '<details id="task-advanced" class="surface settings task-panel"' + (taskAdvanced ? ' open' : '') + '><summary>高级设置 · 自定义程序与固定预设</summary>' +
     (project?.access === 'write' ? '<form id="task-form"><div class="task-fields">' +
     '<label>任务名称<input name="name" required maxlength="80" placeholder="例如：前端构建"></label>' +
     '<label>类型<select name="kind"><option value="build">npm run build</option><option value="test">npm run test</option><option value="program">登记开发程序</option></select></label>' +
@@ -303,8 +314,7 @@ function taskPanel() {
     '<button class="button primary" type="submit">登记任务</button></div></form>' : '') +
     '<div class="task-profiles">' + config.profiles.map(p => '<div class="row-actions"><strong>' + esc(p.name) + '</strong><code>' + esc(p.id) +
     '</code><span>' + (p.recurring ? '长期' : '一次性') + (p.autoApprove ? ' · 免重复确认' : ' · 需确认') + '</span>' +
-    taskButtons('移除', 'remove', p.id) + '</div>').join('') + '</div></section>' +
-    '<section class="surface settings task-panel"><div class="row-actions"><h2>任务记录与审批</h2>' + taskButtons('刷新', 'refresh', '') + '</div><div id="task-jobs">' + taskRows() + '</div></section>';
+    taskButtons('移除', 'remove', p.id) + '</div>').join('') + '</div></details>';
 }
 function render() {
   $('#navigation').innerHTML = navs.map(([id, label, img]) => '<button class="nav-button' + (id === state.page ? ' active' : '') +
@@ -352,6 +362,8 @@ function editProject(project) {
 document.addEventListener('click', event => {
   const setupSummary = event.target.closest('#gemini-auth > summary');
   if (setupSummary) { state.setupOpen = !setupSummary.parentElement.open; return; }
+  const taskSummary = event.target.closest('#task-advanced > summary');
+  if (taskSummary) { taskAdvanced = !taskSummary.parentElement.open; return; }
   const target = event.target.closest('button');
   if (!target || target.disabled) return;
   if (target.dataset.taskAction) {
@@ -486,6 +498,7 @@ setInterval(() => {
 }, 4000);
 api.onTaskPending(() => {
   if (state.page === 'tasks') void act(() => refreshTasks(false));
+  else if (!$('#modal')?.open) setPage('tasks');
   else toast('Gemini 发起了任务，请到「任务与终端」确认。');
 });
 api.onStatus(status => {

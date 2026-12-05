@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { workspaceTaskSession, workspaceTaskStore } from '../src/main/bridge/workspace-tasks.mjs';
 import { launchWorkspaceTask } from '../src/main/bridge/task-process.mjs';
+import { findTaskToolchain } from '../src/main/bridge/task-toolchain.mjs';
 
 const projectId = 'p-aa2211bb9900';
 async function until(fn) {
@@ -13,25 +14,82 @@ async function until(fn) {
   assert.fail('Task condition timed out.');
 }
 
-async function fixture(t, options = {}) {
+async function fixture(t, { findToolchain, ...options } = {}) {
   const root = await realpath(await mkdtemp(path.join(tmpdir(), 'gemrelay-tasks-')));
   const project = path.join(root, 'demo'), registry = path.join(root, 'projects.json');
   await mkdir(project);
   const permit = access => writeFile(registry, JSON.stringify({ version: 1, projects: [{ id: projectId, name: 'demo', path: project, access }] }));
   await permit('write');
-  const store = workspaceTaskStore({ file: path.join(root, 'tasks.json'), registry, save: writeFile });
+  const store = workspaceTaskStore({ file: path.join(root, 'tasks.json'), registry, save: writeFile, findToolchain });
   const controller = new AbortController();
   const grant = new Set(['first', 'second']);
   const session = workspaceTaskSession({ store, registry, signal: controller.signal, isAuthorized: key => grant.has(key), ...options });
   t.after(async () => { controller.abort(); await session.close(); await rm(root, { recursive: true, force: true }); });
   const handlers = new Map();
   session.register({ registerTool(name, spec, run) { handlers.set(name, args => [spec, run, args]); } });
-  const call = async (tool, args, owner = 'first') => {
-    const [spec, run] = handlers.get('workspace_task_' + tool)(args);
+  const invoke = async (tool, args, owner = 'first') => {
+    const [spec, run] = handlers.get(tool)(args);
     return run(spec.inputSchema.parse({ projectId, ...args }), { authInfo: { extra: { workspaceGrant: owner } } });
   };
-  return { project, root, grant, permit, store, session, call };
+  return { project, root, grant, permit, store, session, invoke, call: (tool, args, owner) => invoke('workspace_task_' + tool, args, owner) };
 }
+
+test('local toolchain lookup ignores project-local entries and never needs an npm shell shim', async t => {
+  const f = await fixture(t);
+  const executable = process.platform === 'win32' ? 'node.exe' : 'node';
+  const local = path.join(f.project, 'bin'), installed = path.join(f.root, 'installed');
+  for (const directory of [local, installed]) {
+    const npm = path.join(directory, 'node_modules', 'npm', 'bin');
+    await mkdir(npm, { recursive: true });
+    await writeFile(path.join(directory, executable), 'not executed');
+    await chmod(path.join(directory, executable), 0o700);
+    await writeFile(path.join(npm, 'npm-cli.js'), 'not executed');
+  }
+  const found = await findTaskToolchain(f.project, { PATH: [local, installed].join(path.delimiter) });
+  assert.equal(found.exe, await realpath(path.join(installed, executable)));
+  assert.equal(found.npm, await realpath(path.join(installed, 'node_modules', 'npm', 'bin', 'npm-cli.js')));
+});
+
+test('quick commands require no saved task and still require local approval', async t => {
+  let npm, launches = 0;
+  const f = await fixture(t, { findToolchain: () => ({ exe: process.execPath, npm }), launch: async ({ args, onData }) => {
+    launches++;
+    assert.deepEqual(args.slice(1), ['run', 'test']);
+    onData('stdout', Buffer.from('unique stdout'));
+    onData('stderr', Buffer.from('unique stderr'));
+    return { done: Promise.resolve({ exitCode: 7 }), stop() {} };
+  } });
+  npm = path.join(f.root, 'npm-cli.js');
+  await writeFile(npm, 'fixture');
+  const packagePath = path.join(f.project, 'package.json');
+  await writeFile(packagePath, '{"scripts":{"test":"fixture"}}');
+  assert.equal((await f.invoke('exec_command', { cmd: 'npm test' })).isError, true);
+  await f.store.enable(projectId, true);
+  await assert.rejects(f.invoke('exec_command', { cmd: 'npm run test && echo fixture' }));
+  assert.match((await f.invoke('exec_command', { cmd: 'npm run build' })).content[0].text, /build 脚本/);
+  let job = (await f.invoke('exec_command', { cmd: 'npm test' })).structuredContent;
+  assert.equal(job.status, 'awaiting_approval');
+  assert.equal(launches, 0);
+  assert.equal((await f.invoke('exec_command', { cmd: 'npm run test' })).structuredContent.command_id, job.command_id);
+  assert.equal((await f.invoke('read_output', { command_id: job.command_id }, 'second')).isError, true);
+  assert.equal((await f.invoke('kill_command', { command_id: job.command_id })).structuredContent.status, 'cancelled');
+  job = (await f.invoke('exec_command', { cmd: 'npm test' })).structuredContent;
+  await writeFile(packagePath, '{"scripts":{"test":"fixture changed"}}');
+  await f.session.decision(job.command_id, true);
+  await until(() => f.session.localJobs().at(-1).status === 'configuration_changed');
+  assert.equal(launches, 0);
+  job = (await f.invoke('exec_command', { cmd: 'npm test' })).structuredContent;
+  await f.session.decision(job.command_id, true);
+  const output = await until(async () => {
+    const data = (await f.invoke('read_output', { command_id: job.command_id })).structuredContent;
+    return data?.status === 'exited' && data;
+  });
+  assert.equal(output.exit_code, 7);
+  assert.equal(output.stdout.text, 'unique stdout');
+  assert.equal(output.stderr.text, 'unique stderr');
+  assert.equal((await f.call('list', {})).structuredContent.tasks.length, 0);
+  assert.equal(launches, 1);
+});
 
 test('preset and temporary tasks enforce project scope, local consent, and grant ownership', async t => {
   const started = [];
@@ -55,7 +113,7 @@ test('preset and temporary tasks enforce project scope, local consent, and grant
   assert.equal((await f.call('output', { jobId, projectId: 'p-000000000000' })).isError, true);
   await f.session.decision(jobId, true);
   await until(async () => (await f.call('output', { jobId })).structuredContent.status === 'running');
-  assert.equal((await f.call('input', { jobId, text: 'ping\n' })).isError, undefined);
+  assert.equal((await f.invoke('write_stdin', { command_id: jobId, chars: 'ping\n' })).isError, undefined);
   const data = (await f.call('output', { jobId, offset: 5, limit: 2 })).structuredContent;
   assert.equal(data.text, 'pi'); assert.equal(data.nextOffset, 7); assert.equal(data.hasMore, true);
   assert.equal((await f.call('list', {})).structuredContent.tasks.length, 0);

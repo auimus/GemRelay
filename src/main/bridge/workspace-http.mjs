@@ -105,7 +105,7 @@ export function createWorkspaceApp({ origin, registry, health, storage, onManual
   }, express.json({ limit: '256kb', strict: true }), async (req, res) => {
     if (!req.body || Array.isArray(req.body)) return res.sendStatus(400);
     const mcp = new McpServer(serverInfo, {
-      instructions: workspaceInstructions + (taskSession ? ' For builds and tests use workspace_task_list to discover locally registered tasks; execute by task ID and poll workspace_task_output using the job ID. A pending desktop approval is not execution.' : '') +
+      instructions: workspaceInstructions + (taskSession ? ' For npm builds and tests use exec_command with the project ID and command. Then use read_output with command_id to read the status and both output streams; do not launch again when awaiting desktop approval. Named advanced tasks may be discovered with workspace_task_list.' : '') +
         (extensions ? extensionInstructions : ''),
     });
     res.once('close', () => { void mcp.close().catch(() => {}); });
