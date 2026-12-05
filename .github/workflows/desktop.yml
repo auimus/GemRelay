@@ -27,6 +27,10 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
+        if: matrix.platform != 'win32'
+      - name: Test Windows serially
+        if: matrix.platform == 'win32'
+        run: npm run test:windows-ci
       - run: npm run pack -- ${{ matrix.platform }} ${{ matrix.arch }}
       - name: Verify native PTY in Electron
         if: matrix.platform != 'win32'

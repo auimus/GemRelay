@@ -9,7 +9,8 @@ const environment = () => Object.fromEntries(Object.entries(process.env).filter(
 const windowsArgs = args => args.map(arg => '"' + arg.replace(/(\\*)"/g, (_, slashes) => slashes + slashes + '\\"')
   .replace(/\\+$/, slashes => slashes + slashes) + '"').join(' ');
 let ptyModule;
-export const windowsStartupTimeoutMs = 30_000;
+// Windows CI has exceeded 30 seconds before the supervisor acknowledged launch.
+export const windowsStartupTimeoutMs = 60_000;
 const loadPty = () => ptyModule ??= import('node-pty').catch(() => null);
 export const supportsWorkspacePty = async () => process.platform !== 'win32' && !!(await loadPty())?.spawn;
 
